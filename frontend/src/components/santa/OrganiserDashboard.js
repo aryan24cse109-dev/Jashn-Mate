@@ -48,13 +48,14 @@ function ScheduleForm({ event, act }) {
   </form>;
 }
 
-export default function OrganiserDashboard({ event, act, onBack, onDelete, onOpenMine, deleting = false }) {
+export default function OrganiserDashboard({ event, act, onBack, onDelete, onOpenMine, deleting = false, deleteError }) {
   const [tab, setTab] = useState("overview");
   const [confirm, setConfirm] = useState(null);
   const [copied, setCopied] = useState("");
   const [person, setPerson] = useState({ name: "", email: "" });
   const [note, setNote] = useState("");
   const drawn = ["drawn", "revealed", "completed"].includes(event.status);
+  const locked = ["revealed", "completed"].includes(event.status);
   const joined = event.participants.filter((p) => p.joined).length;
   const purchased = event.participants.filter((p) => bought.includes(p.giftStatus)).length;
   const nameOf = (id) => event.participants.find((p) => p.id === id)?.name ?? "?";
@@ -91,7 +92,7 @@ export default function OrganiserDashboard({ event, act, onBack, onDelete, onOpe
       </div>
 
       <Card className="jm-santa-panel" role="tabpanel">
-        {act.error && <p role="alert" className="jm-santa-error">{act.error.message}</p>}
+        {(act.error || deleteError) && <p role="alert" className="jm-santa-error">{(act.error ?? deleteError).message}</p>}
         {act.isSuccess && ["settings", "schedule"].includes(tab) && <p role="status" className="jm-muted text-sm">Saved for everyone.</p>}
 
         {tab === "overview" && <div className="grid gap-4">
@@ -115,19 +116,19 @@ export default function OrganiserDashboard({ event, act, onBack, onDelete, onOpe
         </div>}
 
         {tab === "people" && <div className="grid gap-4">
-          {(event.status === "open" || event.rules.allowLate) ? (
+          {(!locked && (event.status === "open" || event.rules.allowLate)) ? (
             <form className="jm-santa-row" onSubmit={(e) => { e.preventDefault(); if (!person.name.trim()) return;
               run({ action: "addParticipant", name: person.name.trim(), email: person.email.trim() }, () => setPerson({ name: "", email: "" })); }}>
               <Field label="Name" value={person.name} maxLength={80} onChange={(e) => setPerson({ ...person, name: e.target.value })} />
               <Field type="email" label="Email (optional)" value={person.email} onChange={(e) => setPerson({ ...person, email: e.target.value })} />
               <Button type="submit" variant="primary" disabled={act.isPending || event.participants.length >= event.limit}>Add</Button>
-            </form>) : <p className="jm-muted text-sm">Registration is closed and names are drawn. Removing someone clears the draw so you can redraw.</p>}
-          {drawn && event.rules.allowLate && <p className="jm-muted text-sm">Adding someone after the draw clears it, so you will need to draw again.</p>}
+            </form>) : <p className="jm-muted text-sm">{locked ? "Participants are locked after the reveal." : "Registration is closed. Removing someone before the reveal clears the draw."}</p>}
+          {!locked && drawn && event.rules.allowLate && <p className="jm-muted text-sm">Adding someone after the draw clears it, so you will need to draw again.</p>}
           <ul className="jm-santa-people">
             {event.participants.map((p) => <li key={p.id}>
               <span>{p.name}<small>{p.email || "No email"}</small></span>
               <Badge tone={p.joined ? "pine" : "gold"}>{p.joined ? "Joined" : "Invited"}</Badge>
-              <button type="button" aria-label={"Remove " + p.name} disabled={act.isPending}
+              <button type="button" aria-label={"Remove " + p.name} disabled={act.isPending || locked}
                 onClick={() => (drawn ? setConfirm({ kind: "remove", p }) : run({ action: "removeParticipant", participantId: p.id }))}><Trash2 size={16} /></button>
             </li>)}
           </ul>

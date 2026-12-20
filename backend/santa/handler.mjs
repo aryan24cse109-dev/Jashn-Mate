@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { DeleteCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
+import { createHash, randomUUID } from "node:crypto";
+import { TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
 import { database } from "../shared/dynamo.mjs";
 import { authenticated, bodyOf, HttpError, success } from "../shared/http.mjs";
 import {
@@ -23,6 +23,44 @@ function asHttp(error) {
   return error;
 }
 
+async function verifiedEmail(request, userId) {
+  const origin = process.env.COGNITO_USERINFO_ORIGIN;
+  if (!origin) throw new HttpError(503, "SANTA_SIGNUP_UNAVAILABLE", "Secret Santa registration is unavailable.");
+  const authorization = request.headers?.authorization ?? request.headers?.Authorization;
+  if (!/^Bearer [^\s]+$/i.test(authorization ?? "")) {
+    throw new HttpError(401, "AUTH_REQUIRED", "Sign in again to join Secret Santa.");
+  }
+  let profile;
+  try {
+    const response = await fetch(new URL("/oauth2/userInfo", origin), {
+      headers: { Authorization: authorization }, redirect: "error", signal: AbortSignal.timeout(5000),
+    });
+    if (response.status === 401 || response.status === 403) {
+      throw new HttpError(401, "AUTH_REQUIRED", "Sign in again to join Secret Santa.");
+    }
+    if (!response.ok) throw new Error("User information unavailable");
+    profile = await response.json();
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(503, "SANTA_SIGNUP_UNAVAILABLE", "Could not check your account email. Try again shortly.");
+  }
+  if (profile?.sub !== userId || ![true, "true"].includes(profile.email_verified)
+      || typeof profile.email !== "string" || !profile.email) {
+    throw new HttpError(403, "VERIFIED_EMAIL_REQUIRED", "Join with an account that has a verified email.");
+  }
+  return profile.email.trim().toLowerCase();
+}
+
+function checkSize(doc) {
+  if (Buffer.byteLength(JSON.stringify(doc)) > 350_000) {
+    throw new HttpError(422, "SANTA_STORAGE_LIMIT", "This exchange has reached its storage limit. Shorten wishlist text or contact your organiser.");
+  }
+}
+
+const memberDelete = (userId, exchangeId) => ({
+  Delete: { TableName: table, Key: workspaceKey(userId, memberSk(exchangeId)) },
+});
+
 async function readExchange(id) {
   if (!uuid.test(id ?? "")) throw notFound();
   const row = await readRecord(...exchangeKey(id));
@@ -41,6 +79,7 @@ async function update(id, change) {
     const { doc, version } = await readExchange(id);
     const { result, writes = [] } = change(doc);
     try {
+      checkSize(doc);
       await saveRecord(...exchangeKey(id), doc, version, undefined, writes);
       return result;
     } catch (error) {
@@ -50,7 +89,17 @@ async function update(id, change) {
 }
 
 async function create(userId, body) {
-  const input = parse(createSchema, body);
+  const { requestId, ...input } = parse(createSchema, body);
+  const requestKey = requestId && "SANTA_REQUEST#" + requestId;
+  const fingerprint = requestKey && createHash("sha256").update(JSON.stringify(input)).digest("hex");
+  const replay = async () => {
+    const prior = requestKey && await readRecord(userId, requestKey);
+    if (!prior) return null;
+    if (prior.fingerprint !== fingerprint) throw new HttpError(409, "REQUEST_ID_CONFLICT", "Start a new request to create a different exchange.");
+    return viewFor((await readExchange(prior.exchangeId)).doc, userId);
+  };
+  const prior = await replay();
+  if (prior) return prior;
   const id = randomUUID();
   const now = new Date().toISOString();
   for (let attempt = 0; ; attempt++) {
@@ -58,11 +107,20 @@ async function create(userId, body) {
     const doc = createExchange(input, { ownerId: userId, id, code, now });
     const codeItem = { TableName: table, Item: { ...workspaceKey(...codeKey(code)), exchangeId: id, version: 1 }, ...versionGuard(0) };
     try {
-      await saveRecord(...exchangeKey(id), doc, 0, undefined, [{ Put: codeItem }, memberPut(userId, id)]);
+      const writes = [{ Put: codeItem }, memberPut(userId, id)];
+      if (requestKey) writes.push({ Put: {
+        TableName: table,
+        Item: { ...workspaceKey(userId, requestKey), exchangeId: id, fingerprint, version: 1,
+          expiresAt: Math.floor(Date.now() / 1000) + 86_400 },
+        ...versionGuard(0),
+      } });
+      await saveRecord(...exchangeKey(id), doc, 0, undefined, writes);
       return viewFor(doc, userId);
     } catch (error) {
-      // A conflict here means the random code was taken; try another.
-      if (!(error instanceof HttpError && error.code === "VERSION_CONFLICT") || attempt >= 4) throw error;
+      if (!(error instanceof HttpError && error.code === "VERSION_CONFLICT")) throw error;
+      const existing = await replay();
+      if (existing) return existing;
+      if (attempt >= 4) throw error;
     }
   }
 }
@@ -87,16 +145,21 @@ async function remove(userId, id) {
   if (!roleOf(doc, userId).organiser) throw new HttpError(403, "ORGANISER_ONLY", "Only the organiser can delete this event.");
   const [pk, sk] = exchangeKey(id);
   const [codePk, codeSk] = codeKey(doc.code);
-  await database.send(new TransactWriteCommand({
-    TransactItems: [
-      { Delete: { TableName: table, Key: workspaceKey(pk, sk), ...versionGuard(version) } },
-      { Delete: { TableName: table, Key: workspaceKey(codePk, codeSk) } },
-      { Delete: { TableName: table, Key: workspaceKey(userId, memberSk(id)) } },
-    ],
-  }));
-  // Participants' membership rows are tidied lazily: a list skips exchanges that no longer exist.
-  await Promise.all(doc.participants.filter((p) => p.userId && p.userId !== userId).map((p) =>
-    database.send(new DeleteCommand({ TableName: table, Key: workspaceKey(p.userId, memberSk(id)) })).catch(() => {})));
+  const members = new Set([userId, ...doc.participants.map((person) => person.userId).filter(Boolean)]);
+  try {
+    await database.send(new TransactWriteCommand({
+      TransactItems: [
+        { Delete: { TableName: table, Key: workspaceKey(pk, sk), ...versionGuard(version) } },
+        { Delete: { TableName: table, Key: workspaceKey(codePk, codeSk) } },
+        ...Array.from(members, (member) => memberDelete(member, id)),
+      ],
+    }));
+  } catch (error) {
+    if (error.CancellationReasons?.[0]?.Code === "ConditionalCheckFailed") {
+      throw new HttpError(409, "VERSION_CONFLICT", "The exchange changed. Refresh and try again.");
+    }
+    throw error;
+  }
   return { deleted: true };
 }
 
@@ -113,8 +176,11 @@ export const handler = authenticated(async (request, userId) => {
       case "PATCH /santa/{santaId}": {
         const input = parse(actionSchema, bodyOf(request));
         return success(await update(id, (doc) => {
+          const removed = input.action === "removeParticipant"
+            ? doc.participants.find((person) => person.id === input.participantId) : null;
           applyAction(doc, userId, input, new Date().toISOString());
-          return { result: viewFor(doc, userId) };
+          const writes = removed?.userId && removed.userId !== doc.organiserId ? [memberDelete(removed.userId, id)] : [];
+          return { result: viewFor(doc, userId), writes };
         }));
       }
       case "DELETE /santa/{santaId}":
@@ -126,9 +192,13 @@ export const handler = authenticated(async (request, userId) => {
       case "POST /santa/codes/{code}/join": {
         const input = parse(joinSchema, bodyOf(request));
         const exchangeId = await exchangeIdForCode(request.pathParameters?.code);
+        const email = await verifiedEmail(request, userId);
+        if (input.email.toLowerCase() !== email) {
+          throw new HttpError(403, "EMAIL_MISMATCH", "Sign in with the verified email you want to use for this exchange.");
+        }
         return success(await update(exchangeId, (doc) => {
           const wasMember = Boolean(roleOf(doc, userId).me);
-          const participantId = joinParticipant(doc, userId, input, today());
+          const participantId = joinParticipant(doc, userId, { ...input, email }, today());
           return { result: { id: exchangeId, participantId }, writes: wasMember ? [] : [memberPut(userId, exchangeId)] };
         }));
       }

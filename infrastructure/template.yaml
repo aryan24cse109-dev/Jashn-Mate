@@ -359,6 +359,9 @@ Resources:
     Properties:
       CodeUri: ../backend/
       Handler: santa/handler.handler
+      Environment:
+        Variables:
+          COGNITO_USERINFO_ORIGIN: !Ref CognitoUserInfoOrigin
       Role: !GetAtt SantaFunctionRole.Arn
       Events:
         ListSanta:

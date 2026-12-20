@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useSyncExternalStore } from "react";
+import { useRef, useState, useSyncExternalStore } from "react";
 import { ArrowLeft, Gift, PartyPopper, Users } from "lucide-react";
 import Card from "@/components/ui/Card";
 import Button from "@/components/ui/Button";
@@ -23,7 +23,8 @@ function JoinFlow({ initialCode, user, onBack, onJoined }) {
   const [code, setCode] = useState(initialCode);
   const [lookup, setLookup] = useState(initialCode.length === 6 ? initialCode : "");
   const [step, setStep] = useState(0);
-  const [who, setWho] = useState({ name: user?.name ?? "", email: user?.email ?? "" });
+  const [name, setName] = useState(user?.name ?? "");
+  const email = user?.email ?? "";
   const preview = useSantaPreview(lookup);
   const join = useSantaJoin(lookup);
   const event = preview.data;
@@ -37,7 +38,7 @@ function JoinFlow({ initialCode, user, onBack, onJoined }) {
 
   function submit(e) {
     e.preventDefault();
-    join.mutate({ name: who.name.trim(), email: who.email.trim() }, { onSuccess: ({ id }) => onJoined(id) });
+    join.mutate({ name: name.trim(), email }, { onSuccess: ({ id }) => onJoined(id) });
   }
 
   return (
@@ -66,16 +67,16 @@ function JoinFlow({ initialCode, user, onBack, onJoined }) {
             <div><Button variant="primary" onClick={() => onJoined(event.id)}>Go to my dashboard</Button></div>
           </> : <>
             {event.closedReason && <p role="alert" className="jm-santa-error">{event.closedReason}</p>}
-            <div><Button variant="primary" onClick={() => setStep(2)}>Continue</Button></div>
+            <div><Button variant="primary" disabled={Boolean(event.closedReason)} onClick={() => setStep(2)}>Continue</Button></div>
           </>}
         </div>}
 
         {shown >= 2 && !event.joined && <form className="grid gap-3" onSubmit={submit}>
           <h2 className="jm-santa-sub">Join {event.name}</h2>
-          <p className="jm-muted text-sm">If your organiser invited you by email, use that email so your invitation is matched to you.</p>
-          <Field label="Your name" value={who.name} maxLength={80} onChange={(e) => setWho({ ...who, name: e.target.value })} />
-          <Field type="email" label="Email" value={who.email} onChange={(e) => setWho({ ...who, email: e.target.value })} />
-          <div><Button type="submit" variant="primary" disabled={join.isPending || !who.name.trim() || !who.email.trim()}>
+          <p className="jm-muted text-sm">Sign in with the account your organiser invited. Your account email links you to your invitation.</p>
+          <Field label="Your name" value={name} maxLength={80} onChange={(e) => setName(e.target.value)} />
+          <Field type="email" label="Account email" value={email} readOnly />
+          <div><Button type="submit" variant="primary" disabled={join.isPending || !name.trim() || !email}>
             <PartyPopper aria-hidden="true" /> Join event</Button></div>
           {join.error && <p role="alert" className="jm-santa-error">{errorText(join.error)}</p>}
         </form>}
@@ -90,24 +91,25 @@ function Exchange({ id, as, onBack, onSwitch }) {
   const remove = useSantaDelete();
   const event = query.data;
   if (query.isLoading) return <div className="jm-santa"><p role="status">Loading Secret Santa…</p></div>;
-  if (!event) return <div className="jm-santa">
+  if (!event || [403, 404].includes(query.error?.status)) return <div className="jm-santa">
     <Button variant="text" onClick={onBack}><ArrowLeft aria-hidden="true" /> Back</Button>
     <p role="alert" className="jm-santa-error">{errorText(query.error) || "This Secret Santa is no longer available."}</p>
   </div>;
   if (as === "org" && event.role.organiser) {
-    return <OrganiserDashboard event={event} act={act} onBack={onBack} deleting={remove.isPending}
+    return <OrganiserDashboard event={event} act={act} onBack={onBack} deleting={remove.isPending} deleteError={remove.error}
       onDelete={() => remove.mutate(id, { onSuccess: onBack })} onOpenMine={event.role.participantId ? () => onSwitch("me") : null} />;
   }
   if (event.role.participantId) {
     return <ParticipantDashboard event={event} act={act} onBack={onBack} onOpenOrganiser={event.role.organiser ? () => onSwitch("org") : null} />;
   }
-  return <OrganiserDashboard event={event} act={act} onBack={onBack} onDelete={() => remove.mutate(id, { onSuccess: onBack })} />;
+  return <OrganiserDashboard event={event} act={act} onBack={onBack} deleting={remove.isPending} deleteError={remove.error} onDelete={() => remove.mutate(id, { onSuccess: onBack })} />;
 }
 
 export default function SecretSantaApp() {
   const { user } = useDashboardSession();
   const list = useSantaList();
   const create = useSantaCreate();
+  const creation = useRef(null);
   const [view, setView] = useState({ name: "home" });
   const [dismissed, setDismissed] = useState(false);
   const urlCode = useSyncExternalStore(() => () => {}, () => new URLSearchParams(window.location.search).get("code") ?? "", () => "");
@@ -122,9 +124,18 @@ export default function SecretSantaApp() {
   }
   if (view.name === "create") {
     return <CreateEvent onCancel={home} busy={create.isPending} error={errorText(create.error)}
-      onPublish={(event) => create.mutate(createBody(event, user?.name || user?.email), {
-        onSuccess: (created) => { celebrate(); setView({ name: "exchange", eventId: created.id, as: "org" }); },
-      })} />;
+      onPublish={(event) => {
+        const body = createBody(event, user?.name);
+        const signature = JSON.stringify(body);
+        if (creation.current?.signature !== signature) creation.current = { signature, id: crypto.randomUUID() };
+        create.mutate({ ...body, requestId: creation.current.id }, {
+          onSuccess: (created) => {
+            creation.current = null;
+            celebrate();
+            setView({ name: "exchange", eventId: created.id, as: "org" });
+          },
+        });
+      }} />;
   }
   if (view.name === "join") {
     return <JoinFlow initialCode="" user={user} onBack={home} onJoined={(eventId) => setView({ name: "exchange", eventId, as: "me" })} />;
@@ -141,7 +152,7 @@ export default function SecretSantaApp() {
         <p>Welcome! Make your gift exchange memorable.</p>
       </section>
       <div className="jm-santa-choices">
-        <button type="button" onClick={() => { create.reset(); setView({ name: "create" }); }} className="jm-santa-choice" data-tone="red">
+        <button type="button" onClick={() => { create.reset(); creation.current = null; setView({ name: "create" }); }} className="jm-santa-choice" data-tone="red">
           <Gift aria-hidden="true" /><b>Create Secret Santa</b><span>For organisers</span></button>
         <button type="button" onClick={() => setView({ name: "join" })} className="jm-santa-choice" data-tone="green">
           <Users aria-hidden="true" /><b>Join Secret Santa</b><span>For participants</span></button>

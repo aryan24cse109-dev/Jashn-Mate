@@ -34,6 +34,7 @@ const dates = z.strictObject({ open: date, close: date, reveal: date, exchange: 
 const invitee = z.strictObject({ id: personId, name: text(80).min(1, "Enter a name."), email });
 
 export const createSchema = z.strictObject({
+  requestId: z.uuid().optional(),
   organiserName: text(80),
   name: text(120).min(1, "Give the event a name."),
   type: z.enum(eventTypes), description: text(1000), theme: text(80), dates,
@@ -108,7 +109,7 @@ export function createExchange(input, { ownerId, id, code, now }) {
   if (input.rules.exclusions.some(([a, b]) => a === b || !ids.has(a) || !ids.has(b))) {
     fail(422, "VALIDATION_ERROR", "Each exclusion pair must name two different participants.");
   }
-  const { organiserName, participants, rules, ...settings } = input;
+  const { organiserName, participants, rules, requestId: _requestId, ...settings } = input;
   return {
     ...settings, id, code, status: "open", organiserId: ownerId, organiser: organiserName || "Event organiser",
     createdAt: now, updatedAt: now,
@@ -124,27 +125,26 @@ export function drawNames(doc) {
   if (people.length < 3) fail(422, "TOO_FEW_PARTICIPANTS", "Add at least 3 participants before drawing.");
   const banned = new Set();
   for (const [a, b] of doc.rules.exclusions) { banned.add(a + ">" + b); banned.add(b + ">" + a); }
-  if (doc.rules.avoidPrevious) for (const [giver, receiver] of Object.entries(doc.previous ?? {})) banned.add(giver + ">" + receiver);
+  if (doc.rules.avoidPrevious) for (const [giver, receiver] of Object.entries(doc.status === "drawn" ? doc.assignments : doc.previous ?? {})) banned.add(giver + ">" + receiver);
   const allowed = (giver, receiver) => giver !== receiver && !banned.has(giver + ">" + receiver);
-  let steps = 0;
-  for (let attempt = 0; attempt < 50; attempt++) {
-    const givers = shuffle(people);
-    const taken = new Set();
-    const result = {};
-    const place = (i) => {
-      if (i === givers.length) return true;
-      if (++steps > 200_000) return false;
-      for (const receiver of shuffle(people)) {
-        if (taken.has(receiver) || !allowed(givers[i], receiver)) continue;
-        taken.add(receiver); result[givers[i]] = receiver;
-        if (place(i + 1)) return true;
-        taken.delete(receiver); delete result[givers[i]];
-      }
-      return false;
-    };
-    if (place(0)) return result;
+  const receivers = new Map();
+  const options = new Map(people.map((giver) => [giver, shuffle(people.filter((receiver) => allowed(giver, receiver)))]));
+  function assign(giver, seen) {
+    for (const receiver of options.get(giver)) {
+      if (seen.has(receiver)) continue;
+      seen.add(receiver);
+      if (receivers.has(receiver) && !assign(receivers.get(receiver), seen)) continue;
+      receivers.set(receiver, giver);
+      return true;
+    }
+    return false;
   }
-  return fail(422, "NO_VALID_DRAW", "These exclusion rules leave no valid draw. Remove an exclusion pair and try again.");
+  for (const giver of shuffle(people)) {
+    if (!assign(giver, new Set())) {
+      fail(422, "NO_VALID_DRAW", "These exclusion rules leave no valid draw. Remove an exclusion pair and try again.");
+    }
+  }
+  return Object.fromEntries(Array.from(receivers, ([receiver, giver]) => [giver, receiver]));
 }
 
 export function roleOf(doc, viewerId) {
@@ -193,6 +193,7 @@ export function summaryFor(doc, viewerId) {
 
 function closedReason(doc, today) {
   if (doc.status !== "open") return "Registration is closed because names are already drawn.";
+  if (doc.dates.open && today < doc.dates.open) return "Registration opens on " + doc.dates.open + ".";
   if (doc.dates.close && doc.dates.close < today && !doc.rules.allowLate) return "Registration closed on " + doc.dates.close + ".";
   return "";
 }
@@ -237,7 +238,14 @@ export function applyAction(doc, viewerId, input, now) {
   if (organiserOnly.has(input.action) && !organiser) fail(403, "ORGANISER_ONLY", "Only the organiser can do this.");
   if (!organiserOnly.has(input.action) && !me) fail(403, "PARTICIPANT_ONLY", "Join this Secret Santa first.");
   const drawn = isDrawn(doc);
-  const clearDraw = () => { doc.previous = doc.assignments; doc.assignments = {}; doc.status = "open"; doc.revealMode = ""; doc.questions = []; };
+  const clearDraw = () => {
+    doc.previous = doc.assignments;
+    doc.assignments = {};
+    doc.status = "open";
+    doc.revealMode = "";
+    doc.questions = [];
+    for (const participant of doc.participants) participant.giftStatus = "not-started";
+  };
 
   switch (input.action) {
     case "settings": {
@@ -253,6 +261,7 @@ export function applyAction(doc, viewerId, input, now) {
       break;
     }
     case "addParticipant": {
+      if (["revealed", "completed"].includes(doc.status)) fail(409, "WRONG_STAGE", "Participants cannot change after the reveal.");
       if (doc.status !== "open" && !doc.rules.allowLate) fail(409, "REGISTRATION_CLOSED", "Registration is closed.");
       if (doc.participants.length >= doc.limit) fail(409, "EVENT_FULL", "This event is full.");
       if (input.email && doc.participants.some((p) => p.email === input.email)) fail(409, "DUPLICATE_EMAIL", "This email is already invited.");
@@ -264,6 +273,7 @@ export function applyAction(doc, viewerId, input, now) {
       break;
     }
     case "removeParticipant": {
+      if (["revealed", "completed"].includes(doc.status)) fail(409, "WRONG_STAGE", "Participants cannot change after the reveal.");
       if (!doc.participants.some((p) => p.id === input.participantId)) fail(404, "PARTICIPANT_NOT_FOUND", "This participant was not found.");
       doc.participants = doc.participants.filter((p) => p.id !== input.participantId);
       doc.rules = { ...doc.rules, exclusions: doc.rules.exclusions.filter((pair) => !pair.includes(input.participantId)) };
@@ -277,6 +287,7 @@ export function applyAction(doc, viewerId, input, now) {
       if (doc.status === "drawn") doc.previous = doc.assignments;
       Object.assign(doc, { assignments, status: "drawn", revealMode: "" });
       doc.questions = [];
+      for (const participant of doc.participants) participant.giftStatus = "not-started";
       break;
     }
     case "startReveal":

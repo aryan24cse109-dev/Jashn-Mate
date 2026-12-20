@@ -143,3 +143,64 @@ Preserve `NEXT_PUBLIC_LOCATION_MAP_KEY` only for the intended browser key. Revie
 AWS native service entitlement is a prerequisite only when intentionally selecting the native alternatives. See [provider migration](ai-provider-migration.md).
 
 [Amplify Gen 3 deploy](https://docs.aws.amazon.com/cli/latest/reference/amplifygen3/deploy.html) · [Amplify environment variables](https://docs.aws.amazon.com/amplify/latest/userguide/environment-variables.html)
+
+## Secret Santa release from 99c816e
+
+The existing production API had no Santa routes during the read-only audit. The merge already defines the seven JWT-protected routes, Lambda, invoke permissions, and runtime role. Santa stores exchanges, invite codes, memberships and creation retry records in the existing workspace table. The role needs only GetItem, Query, PutItem and DeleteItem on that table, plus the standard Lambda logging policy under the current runtime boundary. Cognito verifies the joining account's email through the existing managed-login user-info origin.
+
+The live execution role's IAM simulation denied CreateRole and PassRole on the exact new runtime role. Update the existing bootstrap stack first. The merged bootstrap adds that ARN to the application role and Lambda PassRole allowlists. The runtime boundary, artifact bucket and OIDC configuration stay in place.
+
+### Direct release commands
+
+Use approved scoped credentials. The following preview commands create change sets and upload SAM artifacts. Run them after release approval. Review the complete change set before each execution.
+
+~~~bash
+cd ~/projects/Jashn-Mate
+export AWS_PROFILE=festisync AWS_REGION=ap-south-1 AWS_PAGER=
+aws sts get-caller-identity
+BOOT=jashn-mate-bootstrap
+APP=jashn-mate-events
+ROLE=arn:aws:iam::026586941792:role/JashnMateCloudFormationRole
+BUCKET=jashn-mate-deploy-artifacts-026586941792-ap-south-1
+
+aws cloudformation deploy --stack-name "$BOOT" \
+  --template-file infrastructure/bootstrap.yaml \
+  --capabilities CAPABILITY_NAMED_IAM --no-execute-changeset
+BOOT_CS='<bootstrap change set name or ARN printed above>'
+aws cloudformation describe-change-set --stack-name "$BOOT" --change-set-name "$BOOT_CS" \
+  --query 'Changes[].ResourceChange.[Action,LogicalResourceId,Replacement]' --output table
+# Execute only after separate approval of the bootstrap preview.
+aws cloudformation execute-change-set --stack-name "$BOOT" --change-set-name "$BOOT_CS"
+aws cloudformation wait stack-update-complete --stack-name "$BOOT"
+
+# Reuse the SAM build from this checkout when the artifact is current.
+sam build --template-file infrastructure/template.yaml
+sam deploy --template-file .aws-sam/build/template.yaml --stack-name "$APP" \
+  --s3-bucket "$BUCKET" --s3-prefix "$APP" --role-arn "$ROLE" \
+  --capabilities CAPABILITY_NAMED_IAM --no-execute-changeset
+APP_CS='<application change set name or ARN printed above>'
+aws cloudformation describe-change-set --stack-name "$APP" --change-set-name "$APP_CS" \
+  --query 'Changes[].ResourceChange.[Action,LogicalResourceId,Replacement]' --output table
+# Execute only after separate approval of the application preview.
+aws cloudformation execute-change-set --stack-name "$APP" --change-set-name "$APP_CS" --disable-rollback
+aws cloudformation wait stack-update-complete --stack-name "$APP"
+
+aws amplifygen3 env list --app jashn-mate --profile "$AWS_PROFILE" --region "$AWS_REGION"
+(cd frontend && aws amplifygen3 deploy --app jashn-mate --env production \
+  --profile "$AWS_PROFILE" --region "$AWS_REGION")
+~~~
+
+Both stacks already exist and the commands leave parameter overrides absent to retain their values. Verify each preview keeps Groq selected, keeps the existing Cognito managed-login origin in `CognitoUserInfoOrigin`, and preserves the live API and physical data resources. For this stack the origin is `https://ap-south-1u8353e0og.auth.ap-south-1.amazoncognito.com`. If the origin ever needs configuration, the manual workflow uses repository variable `COGNITO_USERINFO_ORIGIN`. Supply only the existing managed-login origin and leave `/oauth2/userInfo` to the application. The runtime Lambda receives this same name automatically. [SAM deploy](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-cli-command-reference-sam-deploy.html) · [Cognito userInfo](https://docs.aws.amazon.com/cognito/latest/developerguide/userinfo-endpoint.html) · [Amplify Gen 3 deploy](https://docs.aws.amazon.com/cli/latest/reference/amplifygen3/deploy.html)
+
+No new Amplify production variable is required. Leave `NEXT_PUBLIC_AGENT_URL` unset in Amplify production and retain `NEXT_PUBLIC_LOCAL_WORKSPACE=false`. The Python agent is optional local development. To use it set `NEXT_PUBLIC_AGENT_URL=http://127.0.0.1:8000` and `NEXT_PUBLIC_LOCAL_WORKSPACE=true` in `frontend/.env.local` and run Next.js in development mode. Connected users use the workspace API. Cognito still protects actual Python agent requests when its Cognito option is enabled.
+
+### Production smoke checklist
+
+1. Record the current API ID and physical workspace, events, extraction jobs, invitation bucket, and workflow IDs. After rollout compare IDs and verify all seven Santa routes use JWT. Check that an unsigned Santa request is denied.
+2. Sign in with Google from an invitation link. Check redirect, refresh, logout, and deep-link preservation. Use separate browser profiles for the organiser, participants, and an outsider.
+3. Create an exchange, set its dates and limits, pre-invite an email, and share its link. Verify retry produces one exchange. Reject an invalid code, an outside account's direct lookup, and an account trying to use another user's email. Join with a verified account and verify data appears in a fresh browser profile for that account.
+4. Draw with at least three participants. Test exclusions, no self-assignment, one giver per recipient, a redraw with previous matches excluded, and impossible restrictions. Verify the organiser cannot see pairs before a digital reveal. Verify a participant can see only their own assignment, their recipient's wishlist, and questions addressed to them.
+5. Save wishlist, anonymous question/answer, progress, and announcement from separate accounts and verify polling or focus refresh picks them up. Verify both reveal modes, digital thank-you, participant membership lock after reveal, organiser-only deletion, and code and membership cleanup on deletion. Remove a participant before the reveal and verify that account cannot reopen the exchange.
+6. Extract synthetic text, image, selectable and scanned PDFs, and recorded or uploaded audio. Confirm one event, verify My Events and Calendar, then use text and voice planning. Return to a saved assistant chat after refresh and confirm one event, seasonal and gift draft. Check revised drafts, dashboard statistics and gift-purchase reminder cancellation.
+7. Verify interactive route preview and live GPS on a phone. Check the map, managed pickup, arrival, and tracking cleanup. Change event time and reminder preferences and verify reconciled in-app notices. Test email only with an SES-eligible recipient.
+8. Check desktop and mobile theme switching, keyboard navigation and reduced-motion behavior. Inspect Lambda errors and API Gateway responses for redacted diagnostics during the smoke.

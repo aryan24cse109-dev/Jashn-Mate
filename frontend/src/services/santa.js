@@ -5,7 +5,7 @@ import { useWorkspaceQuery } from "@/hooks/useWorkspace";
 import { workspaceRequest } from "@/services/workspace";
 
 // Exchanges are shared, so refresh regularly to pick up what others did on their own devices.
-const live = { refetchInterval: 15_000 };
+const live = { refetchInterval: 15_000, refetchOnWindowFocus: "always" };
 
 export const useSantaList = () => useWorkspaceQuery(["santa"], "/santa", live);
 export const useSantaExchange = (id) => useWorkspaceQuery(["santa", id], id ? "/santa/" + encodeURIComponent(id) : null, live);

@@ -5,13 +5,20 @@ import { beforeEach, mock, test } from "node:test";
 import { DeleteCommand, GetCommand, PutCommand, QueryCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
 
 Object.assign(process.env, {
+  COGNITO_USERINFO_ORIGIN: "https://cognito.example.test",
   AWS_REGION: "ap-south-1", WORKSPACE_TABLE: "test-workspace", EVENTS_TABLE: "test-events",
   AWS_ACCESS_KEY_ID: "offline-test-key", AWS_SECRET_ACCESS_KEY: "offline-test-secret",
 });
 const rejectNetwork = () => assert.fail("Network access is disabled in backend tests.");
 mock.method(http, "request", rejectNetwork);
 mock.method(https, "request", rejectNetwork);
-mock.method(globalThis, "fetch", rejectNetwork);
+mock.method(globalThis, "fetch", async (url, options) => {
+  assert.equal(url.href, "https://cognito.example.test/oauth2/userInfo");
+  const sub = options.headers.Authorization.replace(/^Bearer /, "");
+  const email = accounts[sub];
+  assert.ok(email, "Only test Cognito identities can call userInfo");
+  return Response.json({ sub, email, email_verified: sub !== unverified ? "true" : "false" });
+});
 
 const { database } = await import("../shared/dynamo.mjs");
 const { handler: santa } = await import("../santa/handler.mjs");
@@ -57,9 +64,13 @@ beforeEach(() => rows.clear());
 const organiser = "11111111-1111-4111-8111-111111111111";
 const [amy, ben, cat, dev] = ["a", "b", "c", "d"].map((c) => c.repeat(8) + "-0000-4000-8000-000000000000");
 
+const unverified = "eeeeeeee-0000-4000-8000-000000000000";
+const accounts = { [organiser]: "organiser@example.com", [amy]: "amy@example.com", [ben]: "ben@example.com",
+  [cat]: "cat@example.com", [dev]: "dev@example.com", [unverified]: "unverified@example.com" };
+
 async function call(routeKey, { owner = organiser, path, body } = {}) {
   const result = await santa({
-    routeKey, pathParameters: path, body: body === undefined ? undefined : JSON.stringify(body),
+    routeKey, pathParameters: path, headers: owner ? { authorization: "Bearer " + owner } : {}, body: body === undefined ? undefined : JSON.stringify(body),
     requestContext: { requestId: "t", authorizer: owner && { jwt: { claims: { sub: owner, token_use: "access" } } } },
   });
   return { status: result.statusCode, ...JSON.parse(result.body) };
@@ -94,7 +105,7 @@ test("people on different accounts join one exchange by code, and invitations ar
   assert.equal(preview.data.name, "Office Santa");
   assert.equal(preview.data.participants, undefined, "a preview never lists participants");
   const stolen = await call("POST /santa/codes/{code}/join", { owner: dev, path: { code }, body: { name: "X", email: "amy@example.com" } });
-  assert.equal(stolen.error.code, "ALREADY_CLAIMED");
+  assert.equal(stolen.error.code, "EMAIL_MISMATCH");
   const view = await call("GET /santa/{santaId}", { path: { santaId: id } });
   assert.equal(view.data.participants.filter((p) => p.joined).length, 3);
   assert.deepEqual((await call("GET /santa", { owner: cat })).data.map((s) => s.id), [id]);
@@ -177,4 +188,48 @@ test("input is validated before anything is saved", async () => {
   const extra = await call("POST /santa", { body: { ...settings, participants: [], admin: true } });
   assert.equal(extra.status, 422);
   assert.equal(rows.size, 0);
+});
+
+
+test("an unverified account or a different verified email cannot claim a pending invitation", async () => {
+  const { data } = await call("POST /santa", {
+    body: { ...settings, participants: [{ id: "pending-amy", name: "Amy", email: "amy@example.com" }] },
+  });
+  const join = (owner, email) => call("POST /santa/codes/{code}/join", {
+    owner, body: { name: "Amy", email }, path: { code: data.code },
+  });
+  assert.equal((await join(dev, "amy@example.com")).error.code, "EMAIL_MISMATCH");
+  assert.equal((await join(unverified, "unverified@example.com")).error.code, "VERIFIED_EMAIL_REQUIRED");
+  assert.equal((await join(amy, "amy@example.com")).data.participantId, "pending-amy");
+});
+
+test("retrying create returns the same exchange and a removed member loses access", async () => {
+  const requestId = crypto.randomUUID();
+  const body = { ...settings, participants: [], requestId };
+  const [first, second] = await Promise.all([call("POST /santa", { body }), call("POST /santa", { body })]);
+  assert.ok(first.data.id);
+  assert.equal(first.data.id, second.data.id);
+  assert.equal((await call("POST /santa", { body: { ...body, name: "Different exchange" } })).status, 409);
+  const { id, code } = first.data;
+  const { data: { participantId } } = await call("POST /santa/codes/{code}/join", {
+    owner: amy, path: { code }, body: { name: "Amy", email: "amy@example.com" },
+  });
+  const path = { santaId: id };
+  assert.equal((await call("PATCH /santa/{santaId}", { path, body: { action: "removeParticipant", participantId } })).status, 200);
+  assert.equal(rows.has(keyFor({ userId: amy, sk: "SANTA#" + id })), false);
+  assert.equal((await call("GET /santa/{santaId}", { owner: amy, path })).status, 404);
+});
+
+test("redraw avoids the immediately previous assignments and locks participants after reveal", async () => {
+  const { id, joined } = await exchangeWithThree({ rules: { ...settings.rules, avoidPrevious: true } });
+  const path = { santaId: id };
+  const act = (body) => call("PATCH /santa/{santaId}", { path, body });
+  assert.equal((await act({ action: "draw" })).status, 200);
+  const key = keyFor({ userId: "SANTA#" + id, sk: "EXCHANGE" });
+  const previous = rows.get(key).assignments;
+  assert.equal((await act({ action: "draw" })).status, 200);
+  for (const [giver, receiver] of Object.entries(rows.get(key).assignments)) assert.notEqual(receiver, previous[giver]);
+  await act({ action: "settings", patch: { revealMode: "manual" } });
+  assert.equal((await act({ action: "startReveal" })).status, 200);
+  assert.equal((await act({ action: "removeParticipant", participantId: joined[amy] })).status, 409);
 });
