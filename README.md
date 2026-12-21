@@ -13,7 +13,7 @@ Built for **AWS Winter Hacks 2026** (WeMakeDevs × AWS Builder Center) by team *
 ![Node.js](https://img.shields.io/badge/Node.js-22-5FA04E?logo=nodedotjs&logoColor=fff)
 ![AWS SAM](https://img.shields.io/badge/AWS-SAM-FF9900)
 
-[Live application](https://jashn-mate.amplify.app) · [Demo video](#live-application-and-demonstration) · [Architecture](#technical-architecture) · [Local setup](#installation-and-configuration)
+[Live application](https://jashn-mate.amplify.app) · [Demo video](https://youtu.be/qI5YbgKOCJQ?si=FcIYbwlffO9bPhnW) · [Architecture](#technical-architecture) · [Local setup](#installation-and-configuration)
 
 ![Jashn Mate dashboard with the Christmas theme](docs/images/dashboard.png)
 
@@ -55,7 +55,7 @@ It is designed for families juggling several invitations, hosts managing venue, 
 |---|---|
 | Live application | [jashn-mate.amplify.app](https://jashn-mate.amplify.app) |
 | Source code | [aryan24cse109-dev/Jashn-Mate](https://github.com/aryan24cse109-dev/Jashn-Mate) |
-| Video demonstration (complete application workflow) | `[https://youtu.be/qI5YbgKOCJQ?si=FcIYbwlffO9bPhnW]` |
+| Video demonstration (complete application workflow) | (https://youtu.be/qI5YbgKOCJQ?si=FcIYbwlffO9bPhnW) |
 
 ## Key features
 
