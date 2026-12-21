@@ -55,7 +55,7 @@ It is designed for families juggling several invitations, hosts managing venue, 
 |---|---|
 | Live application | [jashn-mate.amplify.app](https://jashn-mate.amplify.app) |
 | Source code | [aryan24cse109-dev/Jashn-Mate](https://github.com/aryan24cse109-dev/Jashn-Mate) |
-| Video demonstration (complete application workflow) | [INSERT YOUTUBE VIDEO LINK](https://youtu.be/qI5YbgKOCJQ?si=FcIYbwlffO9bPhnW) |
+| Video demonstration (complete application workflow) | [YOUTUBE VIDEO LINK](https://youtu.be/qI5YbgKOCJQ?si=FcIYbwlffO9bPhnW) |
 
 ## Key features
 
