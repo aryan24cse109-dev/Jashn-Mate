@@ -117,6 +117,7 @@ export default function GiftsPage({ target }) {
               <AssistantAction kind="gift" target={event.id} eventId={event.id} festival={event.festivalId ? event : null} />
             </div>}
           </div>
+          {event.giftRequired && !byEvent(event.id).some((gift) => gift.status !== "not-decided") && <p className="jm-muted mt-2">Required but not planned</p>}
           <ul className="mt-2 divide-y divide-[var(--jm-line)]">
             {byEvent(event.id).map((gift) => <li className="flex flex-wrap items-center justify-between gap-2 py-2" key={gift.id}>
               <div><strong>{gift.name || "Gift undecided"}</strong><p className="jm-muted">{[gift.recipient, gift.category, statuses[gift.status],

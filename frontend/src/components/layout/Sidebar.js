@@ -1,5 +1,7 @@
 "use client";
 
+import { santaReleased } from "@/lib/santa-release";
+
 import { Suspense } from "react";
 import { usePathname } from "next/navigation";
 import Link from "next/link";
@@ -23,7 +25,7 @@ export function DashboardBrand({ onNavigate }) {
 function NavigationLinks({ pathname, onNavigate }) {
   const groups = [
     { label: "Workspace", entries: [dashboardHome, dashboardLinks.events, dashboardLinks.festival, dashboardLinks.planner] },
-    { label: "Tools", entries: [dashboardLinks.calendar, dashboardLinks.gifts, dashboardLinks.navigation, dashboardLinks.reminders, dashboardLinks.assistant, dashboardLinks.settings, dashboardLinks.santa] },
+    { label: "Tools", entries: [dashboardLinks.calendar, dashboardLinks.gifts, dashboardLinks.navigation, dashboardLinks.reminders, dashboardLinks.assistant, dashboardLinks.settings, ...(santaReleased ? [dashboardLinks.santa] : [])] },
   ];
 
   return (

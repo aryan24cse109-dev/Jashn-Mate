@@ -14,6 +14,8 @@ import { editPlan } from "@/services/events.service";
 import { workspaceRequest } from "@/services/workspace";
 import { emptyPlan } from "@/lib/event-schema.mjs";
 import { formatDate, formatTimestamp } from "@/lib/dashboard-dates";
+import { navigationEstimate, reliableHeading } from "./navigation-session.mjs";
+import "./navigation.css";
 
 const RouteMap = dynamic(() => import("./RouteMap"), { ssr: false, loading: () => <p role="status">Loading map…</p> });
 const request = (path, body) => workspaceRequest("/navigation/" + path, { method: "POST", body });
@@ -87,6 +89,20 @@ function DayRoutes({ events }) {
   </div>;
 }
 
+function NavigationView({ children, onExit }) {
+  const dialog = useRef(null);
+  useEffect(() => {
+    const element = dialog.current;
+    element.showModal();
+    return () => element.close();
+  }, []);
+  return <dialog ref={dialog} aria-label="Route navigation"
+    onCancel={(event) => { event.preventDefault(); onExit(); }}
+    className="nav-live-screen">
+    <div className="nav-live-layout">{children}</div>
+  </dialog>;
+}
+
 function EventRoute({ event, demo, city }) {
   const [pickupInput, setPickup] = useState(null);
   const pickup = pickupInput ?? (event.plan?.pickup || event.pickup || city || "");
@@ -96,8 +112,11 @@ function EventRoute({ event, demo, city }) {
   const [places, setPlaces] = useState([]);
   const [choice, setChoice] = useState("");
   const [position, setPosition] = useState(null);
+  const [heading, setHeading] = useState(null);
   const [useCurrent, setUseCurrent] = useState(false);
   const [route, setRoute] = useState(null);
+  const [showNavigation, setShowNavigation] = useState(false);
+  const navigationOpen = useRef(false);
   const [busy, setBusy] = useState(false);
   const [tracking, setTracking] = useState(false);
   const [arrived, setArrived] = useState(null);
@@ -120,8 +139,10 @@ function EventRoute({ event, demo, city }) {
 
   const recordPosition = useEffectEvent(({ coords, timestamp }) => {
     const point = [coords.longitude, coords.latitude];
+    if (!(coords.accuracy > 0 && coords.accuracy <= 50) || !point.every(Number.isFinite)) return;
     setPosition(point);
-    if (notifying.current || !route || coords.accuracy > 50) return;
+    setHeading(reliableHeading(coords));
+    if (notifying.current || !route) return;
     const current = routeProgress(route.line, point);
     setProgress({ ...current, timestamp });
     if (current.distanceFromLine > 100 && timestamp - lastReroute.current > 45_000 && !reroute.current) {
@@ -134,7 +155,7 @@ function EventRoute({ event, demo, city }) {
       }).then((recalculated) => {
         if (!controller.signal.aborted) {
           setProgress(null);
-          setRoute({ ...recalculated, label: route.label });
+          setRoute({ ...recalculated, label: route.label, pickupLabel: route.pickupLabel, pickupPosition: route.pickupPosition });
         }
       }, (failure) => { if (!controller.signal.aborted) setError(failure); })
         .finally(() => {
@@ -168,6 +189,19 @@ function EventRoute({ event, demo, city }) {
     };
   }, [tracking, demo]);
 
+  function openNavigation() {
+    navigationOpen.current = true;
+    setShowNavigation(true);
+  }
+
+  function exitNavigation() {
+    navigationOpen.current = false;
+    setShowNavigation(false);
+    setTracking(false);
+    setRecalculating(false);
+    setProgress(null);
+  }
+
   function resetRoute() { setRoute(null); setTracking(false); setArrived(null); setProgress(null); setRecalculating(false); }
   function locate() {
     setError(null);
@@ -192,14 +226,21 @@ function EventRoute({ event, demo, city }) {
       setPlaces(options);
       if (searchOnly) { setChoice("0"); return; }
       const target = options[Number(choice || 0)] ?? options[0];
-      const origin = useCurrent && position ? position : (await resolve(pickup))[0].position;
-      setRoute({ ...(await request("route", { origin, destination: target.position, mode })), label: target.label });
+      const start = useCurrent && position ? { position, label: "Current location" } : (await resolve(pickup))[0];
+      setRoute({ ...(await request("route", { origin: start.position, destination: target.position, mode })),
+        label: target.label, pickupLabel: start.label, pickupPosition: start.position });
+      openNavigation();
     } catch (failure) {
       setError(failure);
     } finally {
       setBusy(false);
     }
   }
+
+  const metrics = route && navigationEstimate(route, tracking ? progress : null);
+  const eta = metrics && new Intl.DateTimeFormat("en-IN", {
+    hour: "numeric", minute: "2-digit", timeZone: event.timeZone,
+  }).format(new Date(metrics.arrivalTime));
 
   return <Card className="jm-panel grid gap-3">
     <h2 className="font-semibold">Route to {event.name}</h2>
@@ -219,44 +260,58 @@ function EventRoute({ event, demo, city }) {
         <Field label="Travel buffer (minutes)" type="number" min="0" max="180" required value={buffer}
           onChange={(e) => setBuffer(Number(e.target.value))} />
       </fieldset>
-      <div><Button type="submit" variant="primary" disabled={busy || tracking || (!pickup.trim() && !useCurrent)}>Calculate route</Button></div>
+      <div><Button type="submit" variant="primary" disabled={busy || tracking || (!pickup.trim() && !useCurrent)}>Navigate</Button></div>
     </form>
     <EventError error={error ?? save.error ?? arrival.error} />
     {busy && <p role="status">Requesting location estimates…</p>}
-    {route && <>
-      <p>{route.label} · {tracking && progress
-        ? ((route.distance * (1 - progress.fraction)) / 1000).toFixed(1) + " km remaining · about " + Math.ceil(route.seconds * (1 - progress.fraction) / 60) + " min"
-        : (route.distance / 1000).toFixed(1) + " km · " + minutesOf(route) + " min"}</p>
-      {!tracking && <p className="jm-muted">Route preview{!useCurrent && " from your entered pickup"}.</p>}
-      {recalculating && tracking && <p role="status">Recalculating route…</p>}
-      <p>{tracking && progress ? "Live estimated arrival: " : "Estimated arrival if leaving at route calculation: "}
-        {labelTime(new Date((tracking && progress ? progress.timestamp : Date.parse(route.estimatedAt))
-          + route.seconds * (tracking && progress ? 1 - progress.fraction : 1) * 1000).toISOString())}</p>
-      {tracking && progress && <p aria-live="polite">Route progress: {Math.round(progress.fraction * 100)}%
-        {progress.distanceFromLine > 100 && " · Off route"}</p>}
-      <p>Recommended departure: {labelTime(departureInstant(event, minutesOf(route), buffer))}</p>
-      <RouteMap route={route} demo={demo} position={tracking ? position : null} />
-      <div className="flex flex-wrap gap-2">
-        <Button onClick={() => save.mutate()} disabled={save.isPending || tracking || (savedRoute && event.plan?.bufferMinutes === buffer)}>Save route to plan</Button>
-        {tracking ? <Button onClick={() => { setTracking(false); setRecalculating(false); }}>Stop tracking</Button>
-          : demo ? <Button disabled={!savedRoute || arrival.isPending || Boolean(arrived)}
-            onClick={() => arrival.mutate({ position: route.destination, accuracy: 5 }, { onSuccess: setArrived })}>Simulate arrival</Button>
-          : <Button disabled={save.isPending || Boolean(arrived)} onClick={() => {
-            if (!navigator.geolocation) {
-              setError(new Error("Location tracking is unavailable in this browser."));
-              return;
-            }
-            setError(null);
-            lastReroute.current = 0;
-            if (arrivalTargetSaved) setTracking(true);
-            else save.mutate(undefined, { onSuccess: () => setTracking(true) });
-          }}>{arrivalTargetSaved ? "Start live navigation" : "Save route and start live navigation"}</Button>}
+    {route && !showNavigation && <div><Button onClick={openNavigation}>Open route preview</Button></div>}
+    {route && showNavigation && <NavigationView onExit={exitNavigation}>
+      <div className="nav-live-map">
+        <RouteMap route={route} demo={demo} position={tracking ? position : null} heading={tracking ? heading : null} />
       </div>
-    </>}
-    {tracking && <p role="status">Tracking arrival…</p>}
-    {arrived && <p role="status">{arrived.duplicate ? "Arrival already recorded." : "Arrival recorded."}
-      {arrived.nextDeparture && " Next departure: " + labelTime(arrived.nextDeparture)}
-      {arrived.nextNeedsRoute && " Open the next event to finish its route."}</p>}
+      <section className="nav-live-panel" aria-label="Navigation details">
+        <div className="nav-live-header">
+          <h2 title={event.name}>{event.name}</h2>
+          <button type="button" className="nav-live-button nav-live-button-stop" onClick={exitNavigation}>Stop navigation</button>
+        </div>
+        <div className="nav-live-details">
+          <dl className="nav-live-metrics">
+            <div><dt>Distance left</dt><dd>{metrics.distanceKm} km</dd></div>
+            <div><dt>Time left</dt><dd>{metrics.minutes} min</dd></div>
+            <div><dt>ETA (estimate)</dt><dd>{eta}</dd></div>
+          </dl>
+          <dl className="nav-live-addresses">
+            <div><dt>Pickup</dt><dd title={route.pickupLabel}>{route.pickupLabel}</dd></div>
+            <div><dt>Destination</dt><dd title={route.label}>{route.label}</dd></div>
+          </dl>
+          <div className="nav-live-actions">
+            <p role="status">{arrived ? (arrived.duplicate ? "Arrival already recorded." : "Arrival recorded.")
+              : recalculating && tracking ? "Recalculating route…" : tracking ? (progress ? "Live GPS" : "Waiting for accurate GPS…")
+              : "Route preview"}
+              {arrived?.nextDeparture && " Next departure: " + labelTime(arrived.nextDeparture)}
+              {arrived?.nextNeedsRoute && " Open the next event to finish its route."}</p>
+            <EventError error={error ?? save.error ?? arrival.error} />
+            {!tracking && !arrived && <>
+              <button type="button" className="nav-live-button" onClick={() => save.mutate()}
+                disabled={save.isPending || (savedRoute && event.plan?.bufferMinutes === buffer)}>Save route to plan</button>
+              {demo ? <button type="button" className="nav-live-button" disabled={!savedRoute || arrival.isPending}
+                onClick={() => arrival.mutate({ position: route.destination, accuracy: 5 }, { onSuccess: setArrived })}>Simulate arrival</button>
+                : <button type="button" className="nav-live-button nav-live-button-primary" disabled={save.isPending} onClick={() => {
+                  if (!navigator.geolocation) {
+                    setError(new Error("Location tracking is unavailable in this browser."));
+                    return;
+                  }
+                  setError(null);
+                  lastReroute.current = 0;
+                  setHeading(null);
+                  if (arrivalTargetSaved) setTracking(true);
+                  else save.mutate(undefined, { onSuccess: () => { if (navigationOpen.current) setTracking(true); } });
+                }}>{arrivalTargetSaved ? "Start live navigation" : "Save route and start live navigation"}</button>}
+            </>}
+          </div>
+        </div>
+      </section>
+    </NavigationView>}
   </Card>;
 }
 

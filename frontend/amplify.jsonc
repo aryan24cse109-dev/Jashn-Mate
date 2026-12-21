@@ -6,7 +6,7 @@
   },
   "deploy": {
     "install": "npm ci",
-    "build": "npx @aws-amplifygen3/adapter-nextjs",
+    "build": "npm ci --prefix ../backend --omit=dev --ignore-scripts --no-audit --no-fund && npx @aws-amplifygen3/adapter-nextjs",
     "output_directory": ".amplify"
   }
 }

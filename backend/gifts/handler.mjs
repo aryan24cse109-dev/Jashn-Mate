@@ -4,7 +4,7 @@ import { authenticated, bodyOf, HttpError, success, validate } from "../shared/h
 import { festivalsForYear } from "../shared/calendar.mjs";
 import { idSchema, money, notes, shortText, yearSchema } from "../shared/workspace-schema.mjs";
 import { deleteRecord, listRecords, publicRecord, readRecord, saveRecord, table } from "../shared/workspace.mjs";
-import { requireEvent } from "../events/store.mjs";
+import { eventVersionCheck, requireEvent } from "../events/store.mjs";
 
 export const gift = z.strictObject({
   name: shortText, recipient: shortText.optional(), category: shortText, plannedBudget: money, actualAmount: money,
@@ -53,28 +53,26 @@ export const handler = authenticated(async (request, userId) => {
   }
   if (request.routeKey === "POST /gifts") {
     const { eventId, festivalId: selectedFestival, year, requestId, gift: value } = validate(startGift, bodyOf(request));
-    const target = selectedFestival ? await festivalGiftTarget(userId, selectedFestival, year) : null;
-    if (eventId) {
-      const event = await requireEvent(userId, eventId);
-      if (event.giftRequired !== true || event.status === "cancelled") {
-        throw new HttpError(422, "GIFT_NOT_REQUIRED", "Choose an event that requires a gift and has not been cancelled.");
-      }
-    }
     const id = requestId ?? randomUUID();
     const lookup = async () => {
       const previous = requestId && await readRecord(userId, giftKey(id));
       if (!previous) return null;
-      if (previous.eventId !== eventId || (previous.festivalKey ?? null) !== (target?.key ?? null)) {
+      if (previous.eventId !== eventId || (previous.festivalKey ?? null) !== (selectedFestival ? "FESTIVAL#" + year + "#" + selectedFestival : null)) {
         throw new HttpError(409, "ID_CONFLICT", "This request ID belongs to another gift target.");
       }
       return success(publicRecord(previous));
     };
     const previous = await lookup();
     if (previous) return previous;
+    const target = selectedFestival ? await festivalGiftTarget(userId, selectedFestival, year) : null;
+    const event = eventId ? await requireEvent(userId, eventId) : null;
+    if (event && (event.giftRequired !== true || event.status === "cancelled")) {
+      throw new HttpError(422, "GIFT_NOT_REQUIRED", "Choose an event that requires a gift and has not been cancelled.");
+    }
     const association = target ? { festivalKey: target.key, festivalId: selectedFestival, year } : { eventId };
     try {
       return success(await saveRecord(userId, giftKey(id), { ...value, id, ...association, updatedAt: new Date().toISOString() },
-        0, eventId, target ? [festivalGiftCheck(userId, target)] : []), 201);
+        0, undefined, [target ? festivalGiftCheck(userId, target) : eventVersionCheck(userId, event)]), 201);
     } catch (error) {
       if (error.code === "VERSION_CONFLICT") {
         const existing = await lookup();

@@ -57,6 +57,24 @@ function schedule(fields) {
   return { startsAt, endsAt };
 }
 
+export function eventVersionCheck(userId, event) {
+  return { ConditionCheck: {
+    TableName: table, Key: eventKey(userId, event.id),
+    ConditionExpression: "#version = :version",
+    ExpressionAttributeNames: { "#version": "version" },
+    ExpressionAttributeValues: { ":version": event.version },
+  } };
+}
+
+export function enableGiftWrite(userId, event) {
+  const check = eventVersionCheck(userId, event).ConditionCheck;
+  return { Put: {
+    TableName: table, ConditionExpression: check.ConditionExpression,
+    ExpressionAttributeNames: check.ExpressionAttributeNames, ExpressionAttributeValues: check.ExpressionAttributeValues,
+    Item: { ...event, ...check.Key, giftRequired: true, version: event.version + 1, updatedAt: new Date().toISOString() },
+  } };
+}
+
 async function change(userId, event, type, previousVersion, confirmation = []) {
   const occurredAt = new Date().toISOString();
   const id = randomUUID();

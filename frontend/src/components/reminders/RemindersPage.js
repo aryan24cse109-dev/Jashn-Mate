@@ -73,7 +73,9 @@ function ReminderPreferences({ initial, onSaved }) {
   const change = (key, value) => setValues((current) => ({ ...current, [key]: value }));
   const flags = [
     ["eventReminders", "Enable event reminders"], ["dayBefore", "One day before events"], ["eventDay", "On the day of events"],
-    ["giftReminders", "Enable pending-gift reminders"], ["departureReminders", "Enable departure reminders"],
+    ["giftReminders", "Enable gift planning and purchase reminders"],
+    ["arrivalNotifications", "Notify when I reach the destination"],
+    ["departureReminders", "Enable next-event departure reminders"],
     ["browserAlerts", "Browser alerts while Jashn-Mate is open"],
   ];
   return <form className="grid gap-3" onSubmit={(event) => {
@@ -83,7 +85,7 @@ function ReminderPreferences({ initial, onSaved }) {
   }}>
     <fieldset className="grid gap-3 sm:grid-cols-2" disabled={save.isPending}>
       {flags.map(([name, label]) => <label className="flex items-center gap-2" key={name}>
-        <input type="checkbox" checked={values[name] ?? (name === "eventReminders")} onChange={async (event) => {
+        <input type="checkbox" checked={values[name] ?? (["eventReminders", "arrivalNotifications"].includes(name))} onChange={async (event) => {
           const checked = event.target.checked;
           if (name === "browserAlerts" && checked && typeof Notification !== "undefined" && Notification.permission === "default") {
             await Notification.requestPermission();

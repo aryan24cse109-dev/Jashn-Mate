@@ -4,6 +4,7 @@ import { SFNClient, StartExecutionCommand } from "@aws-sdk/client-sfn";
 import { createPresignedPost } from "@aws-sdk/s3-presigned-post";
 import { z } from "zod";
 import { authenticated, bodyOf, HttpError, success, validate } from "../shared/http.mjs";
+import { visionImageLimit } from "./media-extraction.mjs";
 import { deadline, publicJob, putJob, readJob, retention, updateJob } from "./extraction-jobs.mjs";
 
 const s3 = new S3Client({});
@@ -17,7 +18,7 @@ const types = {
     "audio/x-wav": "wav", "audio/wave": "wav", "audio/vnd.wave": "wav", "audio/mpeg": "mp3", "audio/mp4": "mp4", "audio/x-m4a": "m4a", "audio/m4a": "m4a",
   },
 };
-const limits = { image: 8 * 1024 ** 2, pdf: 20 * 1024 ** 2, audio: 20 * 1024 ** 2 };
+const limits = { image: process.env.IMAGE_EXTRACTION_PROVIDER === "groq" ? visionImageLimit : 8 * 1024 ** 2, pdf: 20 * 1024 ** 2, audio: 20 * 1024 ** 2 };
 const reserveSchema = z.strictObject({
   sourceType: z.enum(["audio", "image", "pdf"]),
   contentType: z.string().min(1).max(80),
@@ -111,6 +112,8 @@ async function cancel(userId, id) {
 
 export const handler = authenticated(async (request, userId) => {
   switch (request.routeKey) {
+    case "GET /events/extract/capabilities":
+      return success({ imageMaxBytes: limits.image });
     case "POST /uploads/presign":
       return reserveUpload(userId, validate(reserveSchema, bodyOf(request)));
     case "POST /events/extract":

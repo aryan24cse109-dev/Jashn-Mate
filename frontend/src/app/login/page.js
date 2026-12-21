@@ -7,7 +7,7 @@ import { safeReturn } from "@/lib/auth-return";
 import { refreshConnection } from "@/lib/event-session";
 import { localDemoEnabled, signIn, signUp } from "@/lib/auth";
 
-function GoogleLogin() {
+function CognitoLogin() {
   const params = useSearchParams();
   const router = useRouter();
   const next = safeReturn(params.get("next"));
@@ -38,13 +38,17 @@ function GoogleLogin() {
       <h1 id="signin-title" className="text-3xl font-semibold">Plan your next celebration</h1>
       <p className="mt-2 text-sm text-muted">Sign in to find your invitations, plans, and reminders in one place.</p>
       {checking ? <p className="mt-6 text-sm" role="status">Checking your sign-in…</p>
-        : opening ? <p className="mt-6 text-sm" role="status">Opening Google sign-in…</p>
-          : <a className="mt-6 flex min-h-11 items-center justify-center rounded-full bg-primary px-6 py-3 font-medium text-text motion-safe:transition hover:opacity-90"
+        : opening ? <p className="mt-6 text-sm" role="status">Opening secure sign-in…</p>
+          : <div className="grid gap-3"><a className="mt-6 flex min-h-11 items-center justify-center rounded-full bg-primary px-6 py-3 font-medium text-text motion-safe:transition hover:opacity-90"
               href={"/api/session/login?next=" + encodeURIComponent(next)} onClick={() => setOpening(true)}>
               Continue with Google
-            </a>}
+            </a>
+            <a className="flex min-h-11 items-center justify-center rounded-full border border-muted/40 px-6 py-3 font-medium text-text motion-safe:transition hover:opacity-90"
+              href={"/api/session/login?provider=managed&next=" + encodeURIComponent(next)} onClick={() => setOpening(true)}>
+              Sign in or register with email
+            </a></div>}
       {(error || sessionError) && <p role="alert" className="mt-3 text-sm">
-        {error ? "Google sign-in could not finish. Try again." : "Your existing session could not be checked. Try signing in again."}
+        {error ? "Sign-in could not finish. Try again." : "Your existing session could not be checked. Try signing in again."}
       </p>}
     </section>
   );
@@ -70,7 +74,7 @@ export default function LoginPage() {
   return (
     <main className="mx-auto flex min-h-svh w-full max-w-lg flex-col justify-center gap-5 px-5 py-10 sm:px-8">
       <Link href="/" className="w-fit text-xl font-semibold">Jashn-Mate</Link>
-      <Suspense fallback={<p role="status">Loading sign-in…</p>}><GoogleLogin /></Suspense>
+      <Suspense fallback={<p role="status">Loading sign-in…</p>}><CognitoLogin /></Suspense>
       {localDemoEnabled && <form onSubmit={submit} className="jm-snowy mt-4 rounded-2xl bg-surface p-6">
         <h1 className="text-2xl font-bold">{isSignup ? "Create your account" : "Sign in"}</h1>
         <p className="mt-1 text-sm text-muted">Demo login for now. Any valid email works.</p>

@@ -92,6 +92,10 @@ Parameters:
     Type: String
     Default: ''
     Description: Optional SES region override
+  EnableSecretSanta:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
   ProvisionNavigationMapKey:
     Type: String
     Default: 'false'
@@ -123,6 +127,7 @@ Rules:
         AssertDescription: Bedrock requires approved IAM model resource ARNs.
 
 Conditions:
+  ReleaseSecretSanta: !Equals [!Ref EnableSecretSanta, 'true']
   UseGroq: !Equals [!Ref AiProvider, groq]
   UseBedrock: !Equals [!Ref AiProvider, bedrock]
   WorkerUsesGroq: !Or
@@ -267,6 +272,9 @@ Resources:
         Turns:
           Type: HttpApi
           Properties: {ApiId: !Ref EventApi, Path: '/assistant/turns', Method: POST}
+        ListSessions:
+          Type: HttpApi
+          Properties: {ApiId: !Ref EventApi, Path: /assistant/sessions, Method: GET}
         Session:
           Type: HttpApi
           Properties: {ApiId: !Ref EventApi, Path: '/assistant/sessions/{sessionId}', Method: GET}
@@ -302,6 +310,12 @@ Resources:
               - Effect: Allow
                 Action: dynamodb:ConditionCheckItem
                 Resource: [!GetAtt EventsTable.Arn, !GetAtt WorkspaceTable.Arn]
+              - Effect: Allow
+                Action: geo-places:Geocode
+                Resource: !Sub 'arn:${AWS::Partition}:geo-places:${AWS::Region}::provider/default'
+              - Effect: Allow
+                Action: geo-routes:CalculateRoutes
+                Resource: !Sub 'arn:${AWS::Partition}:geo-routes:${AWS::Region}::provider/default'
               - !If
                 - UseBedrock
                 - {Effect: Allow, Action: 'bedrock:InvokeModel', Resource: !Ref BedrockResourceArns}
@@ -355,6 +369,7 @@ Resources:
                 Resource: !GetAtt WorkspaceTable.Arn
 
   SantaFunction:
+    Condition: ReleaseSecretSanta
     Type: AWS::Serverless::Function
     Properties:
       CodeUri: ../backend/
@@ -387,6 +402,7 @@ Resources:
           Properties: {ApiId: !Ref EventApi, Path: '/santa/codes/{code}/join', Method: POST}
 
   SantaFunctionRole:
+    Condition: ReleaseSecretSanta
     Type: AWS::IAM::Role
     Properties:
       RoleName: !Sub '${AWS::StackName}-SantaFunctionRole'
@@ -454,6 +470,7 @@ Resources:
       Environment:
         Variables:
           EXTRACTION_WORKFLOW: !Ref ExtractionWorkflow
+          IMAGE_EXTRACTION_PROVIDER: !Ref ImageExtractionProvider
       Role: !GetAtt ExtractFunctionRole.Arn
       Events:
         Presign:
@@ -462,6 +479,9 @@ Resources:
         StartExtraction:
           Type: HttpApi
           Properties: {ApiId: !Ref EventApi, Path: /events/extract, Method: POST}
+        ExtractionCapabilities:
+          Type: HttpApi
+          Properties: {ApiId: !Ref EventApi, Path: /events/extract/capabilities, Method: GET}
         ExtractionStatus:
           Type: HttpApi
           Properties: {ApiId: !Ref EventApi, Path: '/events/extract/{jobId}', Method: GET}

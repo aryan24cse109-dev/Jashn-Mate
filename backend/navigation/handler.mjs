@@ -1,37 +1,13 @@
-import { GeoPlacesClient, GeocodeCommand } from "@aws-sdk/client-geo-places";
-import { GeoRoutesClient, CalculateRoutesCommand } from "@aws-sdk/client-geo-routes";
+import { geocode, calculate } from "../shared/location.mjs";
 import { TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
 import { z } from "zod";
 import { authenticated, bodyOf, HttpError, success, validate } from "../shared/http.mjs";
 import { address, coordinates, idSchema, travelMode } from "../shared/workspace-schema.mjs";
 import { isArrival, byAttendance, departureInstant, destinationOf } from "../shared/travel.mjs";
+import { readPreferences } from "../profile/handler.mjs";
 import { database } from "../shared/dynamo.mjs";
 import { readRecord, table as workspace, workspaceKey } from "../shared/workspace.mjs";
 import { listEvents, requireEvent, updateEvent } from "../events/store.mjs";
-
-const region = process.env.LOCATION_REGION || process.env.AWS_REGION;
-const places = new GeoPlacesClient({ region });
-const routes = new GeoRoutesClient({ region });
-
-async function geocode(input) {
-  const result = await places.send(new GeocodeCommand({ QueryText: input.address, MaxResults: 5 }));
-  return (result.ResultItems ?? []).flatMap((item) => coordinates.safeParse(item.Position).success
-    ? [{ position: item.Position, label: item.Address?.Label || item.Title || input.address }] : []);
-}
-
-async function calculate({ origin, destination, mode }) {
-  const result = await routes.send(new CalculateRoutesCommand({
-    Origin: origin, Destination: destination, TravelMode: mode,
-    LegGeometryFormat: "Simple", LegAdditionalFeatures: ["Summary"],
-  }));
-  const route = result.Routes?.[0];
-  const line = route?.Legs?.flatMap((leg) => leg.Geometry?.LineString ?? []) ?? [];
-  if (!Number.isFinite(route?.Summary?.Distance) || !Number.isFinite(route.Summary.Duration) || line.length < 2 || line.some((point) => !coordinates.safeParse(point).success)) {
-    throw new HttpError(422, "ROUTE_UNAVAILABLE", "No route was found for those locations and travel mode.");
-  }
-  return { line, distance: route.Summary.Distance, seconds: route.Summary.Duration, destination,
-    origin: line[0], estimatedAt: new Date().toISOString() };
-}
 
 async function arrival(userId, input) {
   const event = await requireEvent(userId, input.eventId);
@@ -44,6 +20,7 @@ async function arrival(userId, input) {
   const next = (await listEvents(userId)).filter((item) => item.id !== event.id && item.date === event.date
     && item.status === "planned" && item.plan?.attendanceStatus !== "skipping"
     && byAttendance(item, event) >= 0).sort(byAttendance)[0];
+  const notify = (await readPreferences(userId)).arrivalNotifications;
   const message = "Arrived at " + event.name + ".";
   let nextDeparture = next ? departureInstant(next) : null;
   try {
@@ -52,11 +29,11 @@ async function arrival(userId, input) {
         ConditionExpression: "#v = :v", ExpressionAttributeNames: { "#v": "version" }, ExpressionAttributeValues: { ":v": event.version } } },
       { Put: { TableName: workspace, Item: { ...workspaceKey(userId, key), arrivedAt, eventId: event.id },
         ConditionExpression: "attribute_not_exists(sk)" } },
-      { Put: { TableName: workspace, Item: {
+      ...(notify ? [{ Put: { TableName: workspace, Item: {
         ...workspaceKey(userId, "NOTICE#" + arrivedAt + "#arrival-" + event.id), id: "arrival-" + event.id,
         eventId: event.id, createdAt: arrivedAt, read: false, type: "arrival", message, version: 1,
         expiresAt: Math.floor(Date.now() / 1000) + 90 * 86_400,
-      } } },
+      } } }] : []),
     ] }));
   } catch (error) {
     if (error.CancellationReasons?.[1]?.Code === "ConditionalCheckFailed") {
@@ -93,7 +70,7 @@ export const handler = authenticated(async (request, userId) => {
   const body = bodyOf(request);
   switch (request.routeKey) {
     case "POST /navigation/geocode":
-      return success(await geocode(validate(z.strictObject({ address: address.min(2) }), body)));
+      return success((await geocode(validate(z.strictObject({ address: address.min(2) }), body))).map(({ position, label }) => ({ position, label })));
     case "POST /navigation/route":
       return success(await calculate(validate(z.strictObject({ origin: coordinates, destination: coordinates, mode: travelMode }), body)));
     case "POST /navigation/arrival":

@@ -1,20 +1,14 @@
 "use client";
 
-import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import Image from "next/image";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import Button from "@/components/ui/Button";
 import Card from "@/components/ui/Card";
+import { useWorkspaceQuery } from "@/hooks/useWorkspace";
 import { cancelExtraction, invitationContentType, readExtraction, startExtraction, uploadInvitation } from "@/services/events.service";
 import { EventError } from "./EventStates";
 import RecordAudio from "./RecordAudio";
-
-const methods = [
-  ["text", "Text"],
-  ["audio", "Voice"],
-  ["image", "Image"],
-  ["pdf", "PDF"],
-];
 
 const terminalStatuses = ["succeeded", "failed", "cancelled"];
 
@@ -31,11 +25,11 @@ const fileTypes = {
 
 export default function InvitationInput({ access, onApply }) {
   const { ready, apiConfigured, local } = access;
-  const id = useId();
+  const limits = useWorkspaceQuery(["extraction-capabilities"], ready ? "/events/extract/capabilities" : null, { retry: false });
   const queryClient = useQueryClient();
   const [method, setMethod] = useState("text");
   const [text, setText] = useState("");
-  const [selections, setSelections] = useState({});
+  const [selection, setSelection] = useState(null);
   const [recordingBusy, setRecordingBusy] = useState(false);
   const [progress, setProgress] = useState("");
   const [error, setError] = useState(null);
@@ -43,16 +37,14 @@ export default function InvitationInput({ access, onApply }) {
   const [uploadId, setUploadId] = useState(null);
   const task = useRef(null);
   const textAttempt = useRef(null);
-  const previews = useRef(new Map());
+  const preview = useRef(null);
   const picker = useRef(null);
 
   useEffect(() => {
-    const urls = previews.current;
     return () => {
       task.current?.abort();
       task.current = null;
-      for (const url of urls.values()) URL.revokeObjectURL(url);
-      urls.clear();
+      if (preview.current) URL.revokeObjectURL(preview.current);
     };
   }, []);
 
@@ -82,8 +74,9 @@ export default function InvitationInput({ access, onApply }) {
     }
   }, [job]);
   const running = Boolean(progress || (jobId && !query.isError && !terminalStatuses.includes(job?.status)));
-  const { file, previewUrl } = selections[method] ?? {};
-  const type = fileTypes[method];
+  const { file, previewUrl } = selection ?? {};
+  const labels = { text: "Written description", audio: "Audio or voice recording", image: "Image attachment", pdf: "PDF attachment" };
+  const imageMaxBytes = limits.data?.imageMaxBytes ?? Math.floor(2.8 * 1024 ** 2);
 
   function resetExtraction() {
     setError(null);
@@ -93,47 +86,28 @@ export default function InvitationInput({ access, onApply }) {
   }
 
   function selectFile(nextFile) {
-    resetExtraction();
-    const previous = previews.current.get(method);
-    if (previous) {
-      URL.revokeObjectURL(previous);
-      previews.current.delete(method);
-    }
-
-    if (nextFile && (!type.formats.includes(invitationContentType(nextFile))
-      || !nextFile.size || nextFile.size > type.maxMiB * 1024 ** 2)) {
-      setSelections((current) => ({ ...current, [method]: null }));
-      setError(new Error("Choose a non-empty " + type.label + " up to " + type.maxMiB + " MiB."));
+    if (!nextFile) return;
+    const mime = invitationContentType(nextFile);
+    const source = Object.keys(fileTypes).find((kind) => fileTypes[kind].formats.includes(mime));
+    if (!source) { setError(new Error("Choose a JPG, PNG, PDF or supported audio file.")); return; }
+    const max = source === "image" ? imageMaxBytes : fileTypes[source].maxMiB * 1024 ** 2;
+    if (!nextFile.size || nextFile.size > max) {
+      setError(new Error("Choose a non-empty " + fileTypes[source].label + " up to " + Math.round(max / 1024 ** 2 * 10) / 10 + " MiB."));
       return;
     }
-
-    const url = nextFile && method !== "pdf" ? URL.createObjectURL(nextFile) : null;
-    if (url) previews.current.set(method, url);
-    setSelections((current) => ({ ...current, [method]: { file: nextFile, previewUrl: url } }));
-  }
-
-  function changeMethod(value) {
-    if (value === method) return;
-    task.current?.abort();
-    task.current = null;
-    setMethod(value);
-    setProgress("");
-    setRecordingBusy(false);
     resetExtraction();
+    if (preview.current) URL.revokeObjectURL(preview.current);
+    preview.current = source === "pdf" ? null : URL.createObjectURL(nextFile);
+    setSelection({ source, file: nextFile, previewUrl: preview.current });
+    setMethod(source);
   }
 
-  function moveTabFocus(event, index) {
-    const last = methods.length - 1;
-    const next = {
-      ArrowLeft: index === 0 ? last : index - 1,
-      ArrowRight: index === last ? 0 : index + 1,
-      Home: 0,
-      End: last,
-    }[event.key];
-    if (typeof next !== "number") return;
-    event.preventDefault();
-    event.currentTarget.parentElement.children[next].focus();
-    changeMethod(methods[next][0]);
+  function removeFile() {
+    if (preview.current) URL.revokeObjectURL(preview.current);
+    preview.current = null;
+    setSelection(null);
+    setMethod("text");
+    resetExtraction();
   }
 
   async function extract(submission) {
@@ -177,94 +151,53 @@ export default function InvitationInput({ access, onApply }) {
     }
   }
 
-  return (
-    <Card className="jm-panel">
-      <h2 className="mb-2 text-lg font-semibold">Extract invitation details</h2>
-      <p className="mb-4 jm-muted">Use an invitation or enter event details in the confirmation form.</p>
-      <div role="tablist" aria-label="Invitation input method" className="mb-4 grid grid-cols-4 gap-1 sm:gap-2">
-        {methods.map(([value, label], index) => (
-          <Button key={value} id={id + "-tab-" + value} role="tab"
-            aria-selected={method === value} aria-controls={id + "-panel-" + value}
-            tabIndex={method === value ? 0 : -1} variant={method === value ? "primary" : "secondary"}
-            className="min-w-0 px-1" onClick={() => changeMethod(value)}
-            onKeyDown={(event) => moveTabFocus(event, index)}>
-            {label}
-          </Button>
-        ))}
+  return <Card className="jm-panel">
+    <h2 className="text-center text-lg font-semibold">Create from an invitation</h2>
+    <p className="mb-4 text-center jm-muted">Describe the event, record your voice, or attach an image, PDF or audio file.</p>
+    {!ready && <p className="jm-muted" role="status">{local ? "Invitation extraction requires the connected cloud workspace."
+      : apiConfigured ? "Sign in to extract invitation details." : "Invitation extraction is unavailable."}</p>}
+    <form onSubmit={extract} className="grid gap-4" onDragOver={(e) => e.preventDefault()} onDrop={(e) => {
+      e.preventDefault();
+      if (ready && !running && !recordingBusy) selectFile(e.dataTransfer.files[0]);
+    }}>
+      <label className="grid gap-2 text-sm font-medium">Event description
+        <textarea value={text} maxLength={8000} rows={4} disabled={running}
+          onChange={(e) => { setText(e.target.value); resetExtraction(); }}
+          className="w-full rounded-md border border-[var(--jm-line)] px-3 py-2" />
+      </label>
+      <div className="flex flex-wrap items-start gap-3">
+        <input ref={picker} type="file" hidden accept={Object.values(fileTypes).flatMap(({ formats, extensions }) => [...formats, ...extensions]).join(",")}
+          onChange={(e) => { selectFile(e.target.files[0]); e.target.value = ""; }} />
+        <Button disabled={!ready || running || recordingBusy} onClick={() => picker.current?.click()}>Attach invitation</Button>
+        <RecordAudio onRecording={selectFile} onBusyChange={setRecordingBusy} disabled={!ready || running} />
       </div>
-      {!ready && (
-        <div className="jm-data-notice mb-4">
-          <p role="status">{local ? "Live extraction is unavailable in the local workspace. Enter event details manually." : apiConfigured
-            ? "Connect your account to extract invitations and save events."
-            : "Live extraction and event saving are unavailable until the event API is configured."}</p>
-          {apiConfigured && !local && <Button variant="text" href="/login/connect">Connect account</Button>}
-        </div>
-      )}
-      {methods.map(([value]) => (
-        <div key={value} id={id + "-panel-" + value} role="tabpanel" aria-labelledby={id + "-tab-" + value}
-          hidden={method !== value}>
-          {method === value && (
-            <form onSubmit={extract} className="grid gap-4">
-              {method === "text" ? (
-                <label className="text-sm font-medium">Event description
-                  <textarea value={text} maxLength={8000} rows={4} disabled={running}
-                    onChange={(event) => {
-                      setText(event.target.value);
-                      resetExtraction();
-                    }}
-                    className="mt-1 block w-full rounded-md border border-[var(--jm-line)] p-3" />
-                </label>
-              ) : (
-                <div className="grid gap-3">
-                  {method === "audio" && <RecordAudio disabled={running} onRecording={selectFile} onBusyChange={setRecordingBusy} />}
-                  <div className="rounded-md border border-dashed border-[var(--jm-line)] p-4"
-                    onDragOver={(event) => {
-                      event.preventDefault();
-                      event.dataTransfer.dropEffect = running || recordingBusy ? "none" : "copy";
-                    }}
-                    onDrop={(event) => {
-                      event.preventDefault();
-                      if (!running && !recordingBusy) selectFile(event.dataTransfer.files[0] ?? null);
-                    }}>
-                    <input ref={picker} hidden type="file" accept={[...type.formats, ...type.extensions].join(",")}
-                      disabled={running || recordingBusy} onChange={(event) => {
-                        selectFile(event.target.files?.[0] ?? null);
-                        event.target.value = "";
-                      }} />
-                    <Button disabled={running || recordingBusy} onClick={() => picker.current?.click()}>
-                      Choose {type.label}
-                    </Button>
-                    <p className="jm-muted mt-2">Or drop a file here. Maximum {type.maxMiB} MiB.</p>
-                    {file && <p className="jm-muted mt-2 break-all" role="status">Selected: {file.name}</p>}
-                  </div>
-                  {method === "audio" && previewUrl && (
-                    <audio className="w-full" controls preload="metadata" src={previewUrl} aria-label="Audio preview" />
-                  )}
-                  {method === "image" && previewUrl && (
-                    <Image src={previewUrl} alt="Preview of the selected invitation" width={480} height={320}
-                      unoptimized className="h-auto max-h-64 w-auto max-w-full rounded-md border border-[var(--jm-line)] object-contain" />
-                  )}
-                </div>
-              )}
-              <div><Button type="submit" disabled={!ready || running || recordingBusy || (method === "text" ? !text.trim() : !file)}>
-                Extract details
-              </Button></div>
-              {running && <p role="status">{progress || "Processing your invitation…"}</p>}
-              {jobId && !terminalStatuses.includes(job?.status) && (
-                <div><Button variant="secondary" disabled={cancel.isPending} onClick={() => cancel.mutate(jobId)}>
-                  {cancel.isPending ? "Cancelling…" : "Cancel extraction"}
-                </Button></div>
-              )}
-              <EventError error={error ?? cancel.error ?? query.error} reload={query.isError ? () => query.refetch() : undefined} />
-              {job?.status === "cancelled" && <p role="status">Extraction cancelled.</p>}
-              {job?.status === "failed" && <p className="jm-error" role="alert">{job.message}</p>}
-              {job?.status === "succeeded" && (
-                <p role="status">Invitation details are in the form below. Review and edit them before saving.</p>
-              )}
-            </form>
-          )}
-        </div>
-      ))}
-    </Card>
-  );
+      {selection && <div className="grid gap-2 rounded-md border border-[var(--jm-line)] p-3">
+        <p className="break-all">{file.name}</p>
+        {selection.source === "image" && <Image src={previewUrl} alt="Invitation preview" unoptimized width={300} height={200} className="max-h-48 w-auto object-contain" />}
+        {selection.source === "audio" && <audio controls src={previewUrl} aria-label="Invitation recording" className="max-w-full" />}
+        <div><Button disabled={running} onClick={removeFile}>Remove attachment</Button></div>
+      </div>}
+      {selection && text.trim() && <label className="grid gap-2 text-sm">
+        Extract from one source
+        <select value={method} disabled={running} onChange={(e) => { setMethod(e.target.value); resetExtraction(); }}
+          className="min-h-11 rounded-md border border-[var(--jm-line)] p-2">
+          <option value="text">{labels.text}</option>
+          <option value={selection.source}>{labels[selection.source]}</option>
+        </select>
+      </label>}
+      <p className="jm-muted" aria-live="polite">Active source · {labels[method]}{selection && text.trim() ? ". The other input stays in the composer." : ""}</p>
+      <div className="flex flex-wrap gap-2">
+        <Button variant="primary" type="submit" disabled={!ready || running || recordingBusy || (method === "text" ? !text.trim() : !file)}>
+          {job?.status === "failed" || job?.status === "cancelled" ? "Retry extraction" : "Extract details"}
+        </Button>
+        {progress && <Button onClick={() => { task.current?.abort(); task.current = null; setProgress(""); }}>Cancel submission</Button>}
+        {jobId && running && <Button disabled={cancel.isPending} onClick={() => cancel.mutate(jobId)}>Cancel extraction</Button>}
+      </div>
+      {running && <p role="status">{progress || "Extracting invitation details…"}</p>}
+      <EventError error={error ?? cancel.error ?? query.error} reload={query.isError ? () => query.refetch() : undefined} />
+      {job?.status === "failed" && <p role="alert">{job.message || "The invitation could not be read."}</p>}
+      {job?.status === "cancelled" && <p role="status">Extraction cancelled.</p>}
+      {job?.status === "succeeded" && <p role="status">Invitation details are in the form below. Review them before saving.</p>}
+    </form>
+  </Card>;
 }

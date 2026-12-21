@@ -8,7 +8,7 @@ export const digestKey = "DIGEST#WEEKLY";
 export const defaultPreferences = {
   displayName: "", city: "", timeZone: "Asia/Kolkata",
   eventReminders: true, dayBefore: false, eventDay: false, giftReminders: true, giftFrequencyDays: 1, departureReminders: true, departureMinutes: 10,
-  browserAlerts: false, weeklySummary: false,
+  arrivalNotifications: true, browserAlerts: false, weeklySummary: false,
 };
 
 const timeZone = z.string().min(1).max(80).refine((value) => {
@@ -22,7 +22,7 @@ const timeZone = z.string().min(1).max(80).refine((value) => {
 
 export const preferences = z.strictObject({
   displayName: z.string().trim().max(120), city: z.string().trim().max(160), timeZone,
-  eventReminders: z.boolean().optional(), giftFrequencyDays: z.int().min(1).max(7).optional(),
+  arrivalNotifications: z.boolean().optional(), eventReminders: z.boolean().optional(), giftFrequencyDays: z.int().min(1).max(7).optional(),
   dayBefore: z.boolean(), eventDay: z.boolean(), giftReminders: z.boolean(), departureReminders: z.boolean(),
   departureMinutes: z.int().min(1).max(180), browserAlerts: z.boolean(), weeklySummary: z.boolean(),
 });
@@ -42,7 +42,7 @@ export const handler = authenticated(async (request, subject) => {
       ...(values.weeklySummary && { dueBucket: "DIGEST", dueAt: nextWeeklyDigest(Date.now(), values.timeZone) }),
       timeZone: values.timeZone,
     };
-    return success(await saveRecord(subject, preferencesKey, { ...defaultPreferences, ...values }, version, undefined,
+    return success(await saveRecord(subject, preferencesKey, { ...defaultPreferences, ...(await readPreferences(subject)), ...values }, version, undefined,
       [{ Put: { TableName: table, Item: digest, ...versionGuard(current?.version ?? 0) } }]));
   }
   throw new HttpError(404, "ROUTE_NOT_FOUND", "This route was not found.");

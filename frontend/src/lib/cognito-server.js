@@ -54,7 +54,7 @@ async function tokenRequest(values) {
   return tokens;
 }
 
-export async function beginLogin(returnTo) {
+export async function beginLogin(returnTo, provider = "google") {
   const pending = await pendingSession();
   pending.state = randomBytes(32).toString("base64url");
   pending.verifier = randomBytes(32).toString("base64url");
@@ -63,7 +63,8 @@ export async function beginLogin(returnTo) {
   const { cognito, clientId, callback } = authConfig();
   const url = new URL("/oauth2/authorize", cognito);
   url.search = new URLSearchParams({
-    client_id: clientId, response_type: "code", redirect_uri: callback, identity_provider: "Google",
+    client_id: clientId, response_type: "code", redirect_uri: callback,
+    ...(provider === "google" && { identity_provider: "Google" }),
     scope: "openid email profile", state: pending.state, code_challenge_method: "S256",
     code_challenge: createHash("sha256").update(pending.verifier).digest("base64url"),
   });

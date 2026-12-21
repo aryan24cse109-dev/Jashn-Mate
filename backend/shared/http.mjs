@@ -50,9 +50,13 @@ export function authenticated(handler) {
       return await handler(request, claims.sub);
     } catch (error) {
       if (error instanceof HttpError) {
-        return response(error.status, {
+        const result = response(error.status, {
           error: { code: error.code, message: error.message, details: error.details, requestId },
         });
+        if (error.status === 429 && Number.isSafeInteger(error.details?.retryAfterSeconds)) {
+          result.headers["retry-after"] = String(error.details.retryAfterSeconds);
+        }
+        return result;
       }
       if (["ThrottlingException", "ProvisionedThroughputExceededException", "TransactionInProgressException"].includes(error.name)) {
         return response(503, { error: { code: "SERVICE_BUSY", message: "The service is busy. Try again.", requestId } });

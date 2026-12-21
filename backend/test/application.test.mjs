@@ -14,6 +14,7 @@ import { invitationPdf, invitationPng, invitationWav } from "../tests/fixtures/m
 import { extractedFields } from "../shared/event-schema.mjs";
 import { SFNClient, StartExecutionCommand } from "@aws-sdk/client-sfn";
 import { DeleteCommand, GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { calculateLeg } from "../assistant/schedule.mjs";
 import { eventConflicts } from "../shared/calendar.mjs";
 
 Object.assign(process.env, {
@@ -77,6 +78,9 @@ function conditionMatches(input) {
   if (!input.ConditionExpression) return true;
   const previous = tableFor(input.TableName).get(keyFor(input.Key ?? input.Item));
   const condition = input.ConditionExpression;
+  if (condition === "attribute_not_exists(sk) OR expiresAt <= :now") {
+    return !previous || previous.expiresAt <= input.ExpressionAttributeValues[":now"];
+  }
   if (condition.startsWith("attribute_not_exists(")) return !previous;
   if (condition.startsWith("attribute_exists(")) return Boolean(previous);
   const [field, value] = condition.split(" = ");
@@ -109,7 +113,12 @@ mock.method(database, "send", async (command) => {
     const { ":user": owner, ":prefix": prefix } = input.ExpressionAttributeValues;
     const rows = [...table.values()].filter((item) => item.userId === owner && item.sk.startsWith(prefix));
     rows.sort((a, b) => a.sk.localeCompare(b.sk) * (input.ScanIndexForward === false ? -1 : 1));
-    return { Items: structuredClone(rows.slice(0, input.Limit ?? rows.length)) };
+    const offset = input.ExclusiveStartKey ? rows.findIndex((row) => row.sk === input.ExclusiveStartKey.sk) + 1 : 0;
+    const items = rows.slice(offset, offset + (input.Limit ?? rows.length));
+    const last = items.at(-1);
+    return { Items: structuredClone(items), ...(last && offset + items.length < rows.length && {
+      LastEvaluatedKey: { userId: owner, sk: last.sk },
+    }) };
   }
   if (!conditionMatches(input)) throw conditionalError();
   if (command instanceof PutCommand) write("Put", input);
@@ -910,4 +919,224 @@ test("navigation preserves longitude-first route points for the map and rejects 
   assert.equal(route.data.seconds, 540);
   line = [origin, [77, 200]];
   assert.equal((await estimate()).status, 422);
+});
+
+test("conversation history paginates by owner, migrates surviving TTL rows and keeps receipts until deletion", async () => {
+  const ids = [randomUUID(), randomUUID()].sort();
+  const draftId = randomUUID();
+  for (const id of ids) {
+    write("Put", { TableName: "test-workspace", Item: { userId: user, sk: "ASSISTANT#SESSION#" + id, version: 1,
+      expiresAt: 1, target: { kind: "event", eventId: randomUUID() },
+      history: [{ question: "Saved conversation", ...(id === ids[0] && { draftId }) }] } });
+  }
+  const target = { kind: "event", eventId: randomUUID() };
+  write("Put", { TableName: "test-workspace", Item: { userId: user, sk: "ASSISTANT#DRAFT#" + draftId,
+    version: 2, status: "saved", target, expiresAt: 1 } });
+  const first = await request(assistant, "GET /assistant/sessions", { query: { limit: "1" } });
+  assert.equal(first.data.items[0].id, ids[0]);
+  assert.equal(first.data.next, ids[0]);
+  const second = await request(assistant, "GET /assistant/sessions", { query: { limit: "1", after: first.data.next } });
+  assert.equal(second.data.items[0].id, ids[1]);
+  assert.equal((await request(assistant, "GET /assistant/sessions", { owner: other })).data.items.length, 0);
+  const key = (id) => ({ userId: user, sk: "ASSISTANT#SESSION#" + id });
+  assert.equal((await getItem("test-workspace", key(ids[0]))).expiresAt, undefined);
+  write("Delete", { TableName: "test-workspace", Key: { userId: user, sk: "ASSISTANT#DRAFT#" + draftId } });
+  const path = { sessionId: ids[0] };
+  const saved = await request(assistant, "GET /assistant/sessions/{sessionId}", { path });
+  assert.equal(saved.data.drafts[draftId], "saved");
+  assert.equal((await request(assistant, "DELETE /assistant/sessions/{sessionId}", { path, owner: other })).status, 404);
+  assert.equal((await request(assistant, "DELETE /assistant/sessions/{sessionId}", { path })).status, 200);
+  assert.equal((await request(assistant, "GET /assistant/sessions/{sessionId}", { path })).status, 404);
+  assert.equal(await getItem("test-workspace", { userId: user, sk: "ASSISTANT#RECEIPT#" + draftId }), null);
+});
+
+test("same-day assistant verifies routes, commits event drafts separately and saves a selected gift in the same thread", async (t) => {
+  const a = await create({ name: "First birthday", startTime: "12:00", endTime: "13:00", address: "Cedar Hall", giftRequired: false });
+  const b = await create({ name: "Second birthday", startTime: "15:00", endTime: "16:00", address: "Aspen Hall", giftRequired: false });
+  const target = { kind: "event", eventId: a.id };
+  const sessionId = randomUUID();
+  t.mock.method(GeoPlacesClient.prototype, "send", async ({ input }) => ({ ResultItems: [{
+    Position: input.QueryText === "Cedar Hall" ? [77.20, 28.61] : [77.23, 28.62],
+  }] }));
+  t.mock.method(GeoRoutesClient.prototype, "send", async () => ({ Routes: [{
+    Summary: { Distance: 2900, Duration: 1200 }, Legs: [{ Geometry: { LineString: [[77.20, 28.61], [77.23, 28.62]] } }],
+  }] }));
+  t.mock.method(BedrockRuntimeClient.prototype, "send", async ({ input }) => {
+    const prompt = JSON.parse(input.messages[0].content[0].text);
+    let output;
+    if (prompt.schedule) {
+      assert.equal(prompt.schedule[0].travelMinutes, 20);
+      assert.equal(prompt.schedule[0].status, "feasible");
+      assert.deepEqual(prompt.events.map(({ id }) => id), [a.id, b.id]);
+      output = { answer: "Attend both and take the verified route. Do you need gifts?", plans: [
+        { eventId: a.id, notes: "Attend lunch", activities: ["Lunch"] },
+        { eventId: b.id, notes: "Attend tea", activities: ["Tea"] },
+      ] };
+    } else {
+      assert.equal(prompt.budget, 1200);
+      output = { answer: "Consider books within the budget.", choices: [{ name: "Cookbook", reason: "A practical gift", store: "" }] };
+    }
+    return { output: { message: { content: [{ text: JSON.stringify(output) }] } } };
+  });
+  const turn = (extra) => request(assistant, "POST /assistant/turns", { body: {
+    target, sessionId, id: randomUUID(), mode: "chat", message: "Plan both birthdays.", ...extra,
+  } });
+  const confirm = (draftId) => request(assistant, "POST /assistant/drafts/{draftId}/confirm", {
+    path: { draftId }, body: { confirm: true },
+  });
+  const draft = await turn({ eventIds: [a.id, b.id] });
+  assert.equal(draft.status, 200, JSON.stringify(draft));
+  assert.equal(draft.data.proposals.length, 2);
+  assert.equal((await confirm(draft.data.proposals[0].draftId)).status, 200);
+  assert.equal((await request(events, "GET /events/{eventId}", { path: { eventId: b.id } })).data.plan, null);
+  assert.equal((await confirm(draft.data.proposals[1].draftId)).status, 200);
+  const offers = await turn({ giftSearch: { eventId: b.id, category: "books", budget: 1200 } });
+  assert.equal(offers.data.giftChoices[0].name, "Cookbook");
+  assert.equal((await request(gifts, "GET /gifts")).data.length, 0);
+  const choice = await turn({ giftChoice: { turnId: offers.data.id, index: 0 } });
+  assert.equal(choice.data.proposals[0].enablesGift, true);
+  assert.equal((await confirm(choice.data.proposals[0].draftId)).status, 200);
+  assert.equal((await confirm(choice.data.proposals[0].draftId)).status, 200);
+  const giftList = (await request(gifts, "GET /gifts")).data;
+  assert.equal(giftList.length, 1);
+  assert.equal(giftList[0].eventId, b.id);
+  assert.equal((await request(events, "GET /events/{eventId}", { path: { eventId: b.id } })).data.giftRequired, true);
+});
+
+test("schedule feasibility reports overlaps, insufficient travel time and unavailable routes", () => {
+  const previous = { id: "a", name: "First", endsAt: "2050-12-24T12:45:00.000Z" };
+  const second = { id: "b", name: "Second", startsAt: "2050-12-24T13:00:00.000Z", plan: { bufferMinutes: 10 } };
+  assert.equal(calculateLeg(previous, second, { seconds: 600 }).status, "conflict");
+  assert.equal(calculateLeg(previous, second, null).status, "unavailable");
+  assert.equal(calculateLeg({ ...previous, endsAt: "2050-12-24T13:15:00.000Z" }, second, null).status, "conflict");
+});
+
+test("disabling arrival notifications records arrival without enqueueing a notice", async () => {
+  const event = await create();
+  const target = [77.2, 28.6];
+  const path = { eventId: event.id };
+  const plan = await request(planner, "PATCH /events/{eventId}/plan", { path, body: {
+    version: event.version, giftRequired: false,
+    plan: { attendanceTime: null, notes: "", activities: [], checklist: [], routeDestination: target, routeMinutes: 12 },
+  } });
+  assert.equal(plan.status, 200, JSON.stringify(plan));
+  const settings = await request(profile, "PATCH /me/preferences", { body: { version: 0, preferences: { ...defaultPreferences, arrivalNotifications: false } } });
+  assert.equal(settings.status, 200);
+  const arrived = await request(navigation, "POST /navigation/arrival", { body: { eventId: event.id, position: target, accuracy: 10 } });
+  assert.equal(arrived.status, 200, JSON.stringify(arrived));
+  assert.ok(await getItem("test-workspace", { userId: user, sk: "ARRIVAL#" + event.id }));
+  assert.equal((await request(reminders, "GET /notifications")).data.some(({ type }) => type === "arrival"), false);
+});
+
+test("personal gift creation rechecks event eligibility in the write transaction", async (t) => {
+  const event = await create({ giftRequired: true });
+  const original = database.send.bind(database);
+  t.mock.method(database, "send", async (command) => {
+    if (command instanceof TransactWriteCommand && command.input.TransactItems.some(({ Put }) => Put?.Item?.sk?.startsWith("GIFT#"))) {
+      const key = { userId: user, sk: "EVENT#" + event.id };
+      const current = await getItem("test-events", key);
+      write("Put", { TableName: "test-events", Item: { ...current, giftRequired: false, version: current.version + 1 } });
+    }
+    return original(command);
+  });
+  const result = await request(gifts, "POST /gifts", { body: {
+    eventId: event.id, requestId: randomUUID(), gift: giftDetails,
+  } });
+  assert.equal(result.status, 409);
+  assert.deepEqual((await request(gifts, "GET /gifts")).data, []);
+});
+
+
+test("assistant separates quota, short throttles, credentials, model access, and service failures", async (t) => {
+  const configuration = { provider: "groq", model: "openai/gpt-oss-120b" };
+  process.env.GROQ_API_KEY = "offline-only";
+  const logs = t.mock.method(console, "warn", () => {});
+  let queue = [];
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    assert.ok(queue.length, "Unexpected provider retry");
+    return queue.shift();
+  });
+  const run = () => infer({
+    system: "Private owned context", input: "Private request",
+    assistant: { requestId: "offline-assistant-1", deadline: Date.now() + 2200, retries: 1 },
+  }, configuration);
+  const limited = (window, retryAfter, remainingRequests = "10") => Response.json({
+    error: { code: "rate_limit_exceeded", message: "Private details; rate limit on " + window },
+  }, { status: 429, headers: {
+    "retry-after": retryAfter, "x-ratelimit-remaining-requests": remainingRequests, "x-request-id": "req_dummy1",
+  } });
+  try {
+    queue = [limited("TPD", "0")];
+    await assert.rejects(run, { code: "AI_QUOTA_EXHAUSTED" });
+    queue = [limited("RPM", "0", "0")];
+    await assert.rejects(run, { code: "AI_QUOTA_EXHAUSTED" });
+    queue = [limited("TPM", "5")];
+    await assert.rejects(run, { code: "AI_RATE_LIMITED", details: { retryAfterSeconds: 5 } });
+    queue = [limited("TPM", "0"), Response.json({ choices: [{ message: { content: "A plan" } }] })];
+    assert.equal((await run()).text, "A plan");
+    for (const [status, code, expected] of [[401, "invalid_api_key", "AI_PROVIDER_AUTH"],
+      [403, "model_not_allowed", "AI_PROVIDER_MODEL"], [500, "server_error", "AI_UNAVAILABLE"]]) {
+      queue = [Response.json({ error: { code, message: "Provider private details" } }, { status })];
+      await assert.rejects(run, { code: expected });
+    }
+    assert.equal(calls, 8);
+    const log = JSON.parse(logs.mock.calls[0].arguments[0]);
+    assert.deepEqual([log.requestId, log.providerRequestId, log.window], ["offline-assistant-1", "req_dummy1", "TPD"]);
+    assert.ok(!logs.mock.calls.some(({ arguments: args }) => args.join(" ").includes("Private")));
+  } finally {
+    delete process.env.GROQ_API_KEY;
+  }
+});
+
+test("assistant serializes duplicate turns and skips research for ordinary planning about today", async (t) => {
+  const event = await create();
+  const turnId = randomUUID();
+  const sessionId = randomUUID();
+  const body = { id: turnId, sessionId, target: { kind: "event", eventId: event.id }, mode: "chat",
+    message: "Help me plan today." };
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  process.env.AI_PROVIDER = "groq";
+  process.env.GROQ_API_KEY = "offline-only";
+  const calls = t.mock.method(globalThis, "fetch", async (_url, request) => {
+    const content = JSON.parse(request.body);
+    assert.ok(content.response_format);
+    assert.equal(content.tools, undefined);
+    started.resolve();
+    await finish.promise;
+    return Response.json({ choices: [{ message: { content: '{"answer":"Call the host first.","changes":{}}' } }] });
+  });
+  try {
+    const first = request(assistant, "POST /assistant/turns", { body });
+    await Promise.race([started.promise, first.then(({ status }) => assert.fail("Inference never started, status " + status))]);
+    const overlap = await request(assistant, "POST /assistant/turns", { body });
+    assert.equal(overlap.error.code, "TURN_IN_PROGRESS");
+    finish.resolve();
+    const done = await first;
+    assert.equal(done.status, 200);
+    assert.deepEqual(await request(assistant, "POST /assistant/turns", { body }), done);
+    assert.equal(calls.mock.callCount(), 1);
+  } finally {
+    finish.resolve();
+    process.env.AI_PROVIDER = "bedrock";
+    delete process.env.GROQ_API_KEY;
+  }
+});
+
+test("model context keeps the current request and recent turns within its byte budget", async () => {
+  const { planningInput } = await import("../assistant/model-context.mjs");
+  const history = Array.from({ length: 16 }, (_, index) => ({ question: "Question " + index, text: "य".repeat(3000) }));
+  const data = planningInput({ request: "Plan both events", schedule: [{ status: "conflict" }] }, {
+    research: "x".repeat(8000), history,
+  });
+  assert.ok(Buffer.byteLength(data) <= 5900);
+  const actual = JSON.parse(data);
+  assert.equal(actual.request, "Plan both events");
+  assert.equal(actual.schedule[0].status, "conflict");
+  assert.equal(actual.research, undefined);
+  assert.equal(actual.conversation.length, 4);
+  assert.equal(actual.conversation.at(-1).question, "Question 15");
+  assert.equal(history[0].text.length, 3000);
 });

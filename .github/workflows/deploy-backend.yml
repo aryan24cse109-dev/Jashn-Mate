@@ -48,6 +48,7 @@ jobs:
       NOTIFICATION_FROM: ${{ vars.NOTIFICATION_FROM }}
       NOTIFICATION_IDENTITY_ARN: ${{ vars.NOTIFICATION_IDENTITY_ARN }}
       NOTIFICATION_SES_REGION: ${{ vars.NOTIFICATION_SES_REGION }}
+      ENABLE_SECRET_SANTA: ${{ vars.ENABLE_SECRET_SANTA }}
       PROVISION_NAVIGATION_MAP_KEY: ${{ vars.PROVISION_NAVIGATION_MAP_KEY }}
     steps:
       - name: Check out the deployment commit
@@ -119,9 +120,13 @@ jobs:
               "NotificationFrom": "NOTIFICATION_FROM",
               "NotificationIdentityArn": "NOTIFICATION_IDENTITY_ARN",
               "NotificationSesRegion": "NOTIFICATION_SES_REGION",
+              "EnableSecretSanta": "ENABLE_SECRET_SANTA",
               "ProvisionNavigationMapKey": "PROVISION_NAVIGATION_MAP_KEY",
           }
           params = {key: os.environ.get(name, "") for key, name in variables.items()}
+          params["EnableSecretSanta"] = params["EnableSecretSanta"] or "false"
+          if params["EnableSecretSanta"] not in ("true", "false"):
+              raise SystemExit("ENABLE_SECRET_SANTA must be true or false.")
           params["ProvisionNavigationMapKey"] = params["ProvisionNavigationMapKey"] or "false"
           email = [params[key] for key in ("CognitoUserInfoOrigin", "NotificationFrom", "NotificationIdentityArn")]
           if any(email) and not all(email):
