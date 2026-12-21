@@ -486,8 +486,8 @@ The repository also includes infrastructure template checks and Playwright tooli
 | Member | Role | Responsibilities |
 |---|---|---|
 | **Aryan Agarwal** ([GitHub](https://github.com/aryan24cse109-dev)) | Backend Developer, Cloud Engineer and System Architect | Backend development; system, workflow and API design; database; AWS, IAM and deployment; authentication; event management; extraction, navigation and reminders; integration of frontend, AI and cloud; production deployment and system testing |
-| `[Shalini Shristhi]` (`[GITHUB PROFILE]`) | Graphic Designer and UI/UX Developer | Visual identity; UI and UX design; festive themes and graphics; responsive frontend; animations; interface refinements |
-| `[Gunjan]` (`[GITHUB PROFILE]`) | AI Assistant Integration Developer | Assistant implementation; conversation design; AI planning and gift recommendations; persistent AI workflows; connecting AI responses to application features with the backend developer |
+| `[Gunjan]` (`[https://github.com/Gunjan10-droid]`) | Team Lead , Graphic Designer and UI/UX Developer | Visual identity; UI and UX design; festive themes and graphics; responsive frontend; animations; interface refinements |
+| `[Shalini Shristhi]` (`[https://github.com/Shalini25sristi]`) | AI Assistant Integration Developer | Assistant implementation; conversation design; AI planning and gift recommendations; persistent AI workflows; connecting AI responses to application features with the backend developer |
 
 ## Future enhancements
 
